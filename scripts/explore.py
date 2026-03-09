@@ -254,6 +254,17 @@ def main():
         "--vlm", action="store_true",
         help="Enable periodic VLM object detection during exploration"
     )
+    parser.add_argument(
+        "--keepalive", action="store_true",
+        help=(
+            "Keep the process alive after exploration ends to maintain dog SDK keepalive. "
+            "NOTE: exploration will be finished; ROS nodes will be destroyed and ROS will be shutdown."
+        ),
+    )
+    parser.add_argument(
+        "--keepalive_interval", type=float, default=30.0,
+        help="In keepalive mode, print status every N seconds (default: 30)."
+    )
     args = parser.parse_args()
 
     with open(CONFIG_PATH) as f:
@@ -483,9 +494,31 @@ def main():
         if camera:
             camera.shutdown()
 
-        print("[Explore] Standing (keepalive). Ctrl+C to exit.")
+        if not args.keepalive:
+            # Default behavior: exit cleanly to avoid misleading observers.
+            print("[Explore] DONE — exiting (no keepalive).")
+            dog.disconnect()
+            return
+
+        # Optional keepalive: make it explicit + observable that exploration is finished.
+        print(
+            "[Explore] KEEPALIVE MODE — exploration finished; ROS is shutdown; "
+            "NO ROS subscriptions are active. Ctrl+C to disconnect and exit."
+        )
         try:
+            last_print = 0.0
             while True:
+                now = time.monotonic()
+                if now - last_print >= max(1.0, float(args.keepalive_interval)):
+                    last_print = now
+                    state_msg = dog.latest_state()
+                    stand_state = None
+                    if isinstance(state_msg, dict):
+                        stand_state = state_msg.get("stand_state")
+                    print(
+                        f"[Explore][KEEPALIVE] status=IDLE stand_state={stand_state} "
+                        f"(not exploring; ROS down; duration={args.duration}s)"
+                    )
                 time.sleep(1.0)
         except KeyboardInterrupt:
             dog.disconnect()
