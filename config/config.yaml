@@ -1,0 +1,30 @@
+# Configuration for Matrix Dog Navigation
+
+dog_sdk:
+  host: "127.0.0.1"
+  send_port: 8081
+  recv_port: 8080
+  heartbeat_interval: 0.5
+
+ros2:
+  # Updated for matrix_0.0.4: published topic name
+  camera_topic: "/front_camera/image_compressed"
+
+vision:
+  model: "gpt-4o"
+  # Threshold for considering the target "reached" (e.g., bounding box size covers X% of image)
+  target_reached_area_ratio: 0.25 
+  
+navigation:
+  max_vx: 0.3
+  max_yaw_rate: 0.5
+  turn_p_gain: 0.005  # legacy: used by dog_controller.navigate_towards
+
+  # P0-1: visual servoing coupled control (dimos visual_servoing_2d style)
+  angular_gain: 0.5           # yaw_rate = x_norm * angular_gain (x_norm in [-1,1])
+  linear_gain: 0.25           # vx = dist_error_m * linear_gain
+  turn_factor_multiplier: 1.5 # how aggressively to reduce fwd speed when turning
+  turn_factor_max_reduction: 0.7  # cap: never reduce fwd speed by more than 70%
+
+  # P0-2: depth-based arrival threshold (replaces area ratio)
+  target_reached_distance_m: 1.0  # stop when closer than this to target

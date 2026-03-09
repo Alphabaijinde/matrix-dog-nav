@@ -1,0 +1,557 @@
+"""
+Autonomous exploration for matrix-dog-nav.
+
+Inspired by dimos frontier_exploration/wavefront_frontier_goal_selector.py.
+
+Strategy:
+  - 0.5m grid tracks visited cells (coverage map)
+  - LiDAR sectors drive obstacle avoidance
+  - Frontier bias: prefer turning toward sides with more unvisited cells
+  - Depth center supplements LiDAR for close frontal obstacles
+  - SpatialMemory records any objects seen during exploration (optional VLM)
+
+State machine:
+  FORWARD  → move, record cells
+  TURN     → obstacle ahead; choose best side (clearance + frontier score)
+  RECOVER  → cornered; back up then turn
+  DONE     → timeout or stuck
+
+Usage:
+  python scripts/explore.py [--duration 900] [--vlm]
+"""
+
+import argparse
+import json
+import math
+import sys
+import time
+from enum import Enum, auto
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+import rclpy
+import yaml
+from nav_msgs.msg import Odometry
+from rclpy.node import Node
+
+# ── project paths ────────────────────────────────────────────────────────────
+SCRIPT_DIR = Path(__file__).parent
+PROJECT_ROOT = SCRIPT_DIR.parent
+CONFIG_PATH = PROJECT_ROOT / "config" / "config.yaml"
+DATA_DIR = PROJECT_ROOT / "data"
+
+sys.path.insert(0, str(SCRIPT_DIR))
+
+from depth_reader import DepthSubscriber, center_depth
+from dog_controller import DogController
+from lidar_reader import LidarSubscriber, SectorDistances
+from spatial_memory import PoseTracker, SpatialMemory
+
+# ── tuning parameters ────────────────────────────────────────────────────────
+
+# Obstacle thresholds (metres)
+OBS_FRONT = 0.65      # start turning
+OBS_SIDE  = 0.45      # side too close
+COR_FRONT = 0.40      # cornered (front)
+COR_SIDE  = 0.35      # cornered (both sides)
+
+# Forward speeds (m/s) based on minimum clearance
+VX_FAST   = 0.35      # clearance > 2.0 m
+VX_MED    = 0.28      # clearance 1.2~2.0 m
+VX_SLOW   = 0.20      # clearance < 1.2 m
+
+# Step durations (seconds)
+STEP_FAST = 3.0
+STEP_MED  = 2.4
+STEP_SLOW = 1.6
+TURN_DUR  = 1.4       # turn step duration
+RECOVER_BACK_DUR  = 1.6
+RECOVER_TURN_DUR  = 1.2
+
+# Coverage grid
+CELL_SIZE = 0.5       # metres per cell
+
+# Frontier scoring
+FRONTIER_RADIUS = 3   # cells: how far to look for unvisited cells per direction
+
+# Stuck detection
+STUCK_TIMEOUT = 4 * 60   # seconds without new cell → give up
+
+
+# ── coverage grid ─────────────────────────────────────────────────────────────
+
+class CoverageGrid:
+    """0.5m resolution visited-cell tracker."""
+
+    def __init__(self, cell_size: float = CELL_SIZE):
+        self.cell_size = cell_size
+        self._visited: set[tuple[int, int]] = set()
+
+    def _to_cell(self, x: float, y: float) -> tuple[int, int]:
+        return (int(math.floor(x / self.cell_size)),
+                int(math.floor(y / self.cell_size)))
+
+    def mark(self, x: float, y: float) -> bool:
+        """Mark cell as visited. Returns True if this is a new cell."""
+        cell = self._to_cell(x, y)
+        if cell in self._visited:
+            return False
+        self._visited.add(cell)
+        return True
+
+    def count(self) -> int:
+        return len(self._visited)
+
+    def frontier_score(
+        self, x: float, y: float, heading_deg: float, side: str
+    ) -> int:
+        """
+        Count unvisited cells in a cone ahead-and-to-the-given-side.
+        Higher score = more unexplored territory that way.
+        """
+        cx, cy = self._to_cell(x, y)
+        # Cone angles relative to world
+        if side == "left":
+            base_angle = heading_deg + 60
+        elif side == "right":
+            base_angle = heading_deg - 60
+        else:
+            base_angle = heading_deg
+
+        score = 0
+        for dr in range(1, FRONTIER_RADIUS + 1):
+            for da in (-30, 0, 30):
+                angle_rad = math.radians(base_angle + da)
+                nx = cx + int(round(dr * math.cos(angle_rad)))
+                ny = cy + int(round(dr * math.sin(angle_rad)))
+                if (nx, ny) not in self._visited:
+                    score += 1
+        return score
+
+    def to_dict(self) -> dict:
+        return {
+            "cell_size": self.cell_size,
+            "visited_count": len(self._visited),
+            "cells": [list(c) for c in self._visited],
+        }
+
+
+# ── ROS2 sensor node ──────────────────────────────────────────────────────────
+
+class SensorNode(Node):
+    """Aggregates odom, lidar, depth into thread-safe state."""
+
+    def __init__(self):
+        super().__init__("explorer")
+
+        self._x: float = 0.0
+        self._y: float = 0.0
+        self._yaw: float = 0.0
+        self._distances: Optional[SectorDistances] = None
+        self._depth_frame: Optional[np.ndarray] = None
+
+        self._odom_sub = self.create_subscription(
+            Odometry, "/odom/mujoco_odom", self._odom_cb, 10
+        )
+        # Delegate lidar/depth to their own subscriber nodes
+        self._lidar_node = LidarSubscriber()
+        self._depth_node = DepthSubscriber()
+
+    def _odom_cb(self, msg: Odometry) -> None:
+        pos = msg.pose.pose.position
+        q = msg.pose.pose.orientation
+        self._x = pos.x
+        self._y = pos.y
+        # yaw from quaternion
+        siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
+        cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+        self._yaw = math.atan2(siny_cosp, cosy_cosp)
+
+    def get_pose(self) -> tuple[float, float, float]:
+        return self._x, self._y, self._yaw
+
+    def get_distances(self) -> Optional[SectorDistances]:
+        return self._lidar_node.get_distances()
+
+    def get_depth_frame(self) -> Optional[np.ndarray]:
+        return self._depth_node.get_frame()
+
+
+# ── state machine ─────────────────────────────────────────────────────────────
+
+class State(Enum):
+    FORWARD  = auto()
+    TURN     = auto()
+    RECOVER  = auto()
+    DONE     = auto()
+
+
+def choose_turn_direction(
+    dists: SectorDistances,
+    x: float,
+    y: float,
+    yaw_deg: float,
+    grid: CoverageGrid,
+) -> tuple[str, float]:
+    """
+    Pick turn direction and yaw_rate.
+
+    Priority:
+      1. Force away from very-close side obstacle
+      2. Frontier score (more unexplored = preferred)
+      3. Simple clearance (more space = preferred)
+
+    Returns (side, yaw_rate).
+    """
+    left_clear  = dists.left  if dists.left  != float("inf") else 10.0
+    right_clear = dists.right if dists.right != float("inf") else 10.0
+
+    # Force: if one side is dangerously close, turn away from it
+    if left_clear < COR_SIDE and right_clear >= COR_SIDE:
+        return "right", -0.45
+    if right_clear < COR_SIDE and left_clear >= COR_SIDE:
+        return "left", +0.45
+
+    # Frontier score
+    left_score  = grid.frontier_score(x, y, yaw_deg, "left")
+    right_score = grid.frontier_score(x, y, yaw_deg, "right")
+
+    # Combined score: frontier weight + clearance bonus
+    left_total  = left_score  * 2 + left_clear
+    right_total = right_score * 2 + right_clear
+
+    if left_total >= right_total:
+        return "left", +0.45
+    else:
+        return "right", -0.45
+
+
+def forward_params(dists: SectorDistances) -> tuple[float, float]:
+    """Return (vx, step_duration) based on minimum lateral clearance."""
+    min_clear = min(
+        dists.front if dists.front != float("inf") else 10.0,
+        dists.left  if dists.left  != float("inf") else 10.0,
+        dists.right if dists.right != float("inf") else 10.0,
+    )
+    if min_clear > 2.0:
+        return VX_FAST, STEP_FAST
+    elif min_clear > 1.2:
+        return VX_MED, STEP_MED
+    else:
+        return VX_SLOW, STEP_SLOW
+
+
+# ── main ──────────────────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(description="Autonomous exploration")
+    parser.add_argument(
+        "--duration", type=int, default=25 * 60,
+        help="Max exploration time in seconds (default: 1500)"
+    )
+    parser.add_argument(
+        "--vlm", action="store_true",
+        help="Enable periodic VLM object detection during exploration"
+    )
+    args = parser.parse_args()
+
+    with open(CONFIG_PATH) as f:
+        cfg = yaml.safe_load(f)
+
+    dog = DogController(CONFIG_PATH)
+    grid = CoverageGrid()
+    tracker = PoseTracker()
+    memory = SpatialMemory(persist_path=str(DATA_DIR / "spatial_memory.json"))
+
+    # Optional VLM
+    vision = None
+    camera = None
+    if args.vlm:
+        try:
+            from ros2_camera import CameraClient
+            from vision_analyzer import VisionAnalyzer
+            camera = CameraClient(CONFIG_PATH)
+            vision = VisionAnalyzer(CONFIG_PATH)
+            print("[VLM] Enabled — will scan for objects every 30s")
+        except Exception as e:
+            print(f"[VLM] Disabled ({e})")
+
+    rclpy.init()
+    sensors = SensorNode()
+
+    def spin_sensors(timeout: float = 0.05) -> None:
+        rclpy.spin_once(sensors, timeout_sec=timeout)
+        rclpy.spin_once(sensors._lidar_node, timeout_sec=timeout)
+        rclpy.spin_once(sensors._depth_node, timeout_sec=timeout)
+
+    def send_vel(vx: float, yaw_rate: float) -> None:
+        dog._send({"type": "velocity", "vx": float(vx), "vy": 0.0,
+                   "yaw_rate": float(yaw_rate)})
+        tracker.update(vx, 0.0, yaw_rate)
+
+    def stop() -> None:
+        send_vel(0.0, 0.0)
+
+    # ── startup ───────────────────────────────────────────────────────────────
+    print("Standing up...")
+    dog.connect_and_stand()
+
+    # Wait for robot to physically stand — poll status until v_world settles
+    # or fall back to a generous fixed wait.
+    print("Waiting for robot to stand...")
+    stand_deadline = time.monotonic() + 6.0
+    while time.monotonic() < stand_deadline:
+        spin_sensors(0.1)
+        state_msg = dog.latest_state()
+        if state_msg and state_msg.get("stand_state") == 1:
+            print("  Robot standing confirmed via state.")
+            break
+    else:
+        # No explicit stand_state — just wait for LiDAR to show real distances
+        print("  No stand_state feedback — waiting 4s for robot to settle...")
+        settle_deadline = time.monotonic() + 4.0
+        while time.monotonic() < settle_deadline:
+            spin_sensors(0.1)
+
+    print("Waiting for sensors...")
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        spin_sensors(0.1)
+        d = sensors.get_distances()
+        if d is not None:
+            # Sanity check: if all sectors < 0.3m the robot is probably not
+            # standing yet — keep waiting.
+            front = d.front if d.front != float("inf") else 10.0
+            left  = d.left  if d.left  != float("inf") else 10.0
+            right = d.right if d.right != float("inf") else 10.0
+            if max(front, left, right) > 0.5:
+                break
+    else:
+        print("ERROR: LiDAR not available or robot not standing")
+        rclpy.shutdown(); return
+
+    print(f"Starting exploration (max {args.duration}s, cell={CELL_SIZE}m)")
+    print(memory.summary())
+
+    state = State.FORWARD
+    start_time = time.monotonic()
+    last_new_cell_time = start_time
+    last_vlm_time = start_time
+    vlm_interval = 30.0  # seconds between VLM scans
+
+    try:
+        while state != State.DONE:
+            spin_sensors()
+
+            elapsed = time.monotonic() - start_time
+            if elapsed >= args.duration:
+                print(f"[Explore] Time limit reached ({elapsed:.0f}s)")
+                state = State.DONE
+                break
+
+            if time.monotonic() - last_new_cell_time > STUCK_TIMEOUT:
+                print("[Explore] Stuck — no new cells in 4 min")
+                state = State.DONE
+                break
+
+            dists = sensors.get_distances()
+            if dists is None:
+                time.sleep(0.1)
+                continue
+
+            x, y, yaw = sensors.get_pose()
+            yaw_deg = math.degrees(yaw)
+            front = dists.front if dists.front != float("inf") else 10.0
+            left  = dists.left  if dists.left  != float("inf") else 10.0
+            right = dists.right if dists.right != float("inf") else 10.0
+
+            # Supplement front reading with depth center
+            depth_frame = sensors.get_depth_frame()
+            if depth_frame is not None:
+                cd = center_depth(depth_frame)
+                front = min(front, cd)
+
+            # ── FORWARD ───────────────────────────────────────────────────────
+            if state == State.FORWARD:
+                # Corner check → RECOVER
+                if front < COR_FRONT or (left < COR_SIDE and right < COR_SIDE):
+                    print(f"[Explore] Cornered! front={front:.2f} L={left:.2f} R={right:.2f}")
+                    state = State.RECOVER
+                    continue
+
+                # Obstacle ahead → TURN
+                if front < OBS_FRONT or left < OBS_SIDE or right < OBS_SIDE:
+                    state = State.TURN
+                    continue
+
+                # Move forward
+                vx, step_dur = forward_params(dists)
+                print(
+                    f"[Explore] FWD vx={vx:.2f} dur={step_dur:.1f}s | "
+                    f"cells={grid.count()} front={front:.2f} L={left:.2f} R={right:.2f}"
+                )
+                step_end = time.monotonic() + step_dur
+                while time.monotonic() < step_end:
+                    send_vel(vx, 0.0)
+                    time.sleep(0.15)
+                    spin_sensors(0.05)
+
+                    # Re-check obstacles mid-step
+                    dists2 = sensors.get_distances()
+                    if dists2:
+                        f2 = dists2.front if dists2.front != float("inf") else 10.0
+                        df = sensors.get_depth_frame()
+                        if df is not None:
+                            f2 = min(f2, center_depth(df))
+                        if (f2 < OBS_FRONT or
+                                (dists2.left  != float("inf") and dists2.left  < OBS_SIDE) or
+                                (dists2.right != float("inf") and dists2.right < OBS_SIDE)):
+                            break
+
+                stop()
+                time.sleep(0.1)
+
+                # Update grid and tracker
+                x2, y2, yaw2 = sensors.get_pose()
+                is_new = grid.mark(x2, y2)
+                if is_new:
+                    last_new_cell_time = time.monotonic()
+
+                # Optional VLM scan
+                if args.vlm and vision and camera:
+                    if time.monotonic() - last_vlm_time >= vlm_interval:
+                        _vlm_scan(camera, vision, memory, tracker, x2, y2)
+                        last_vlm_time = time.monotonic()
+
+            # ── TURN ──────────────────────────────────────────────────────────
+            elif state == State.TURN:
+                dists_now = sensors.get_distances() or dists
+                side, yaw_rate = choose_turn_direction(
+                    dists_now, x, y, yaw_deg, grid
+                )
+                print(f"[Explore] TURN {side} (yaw_rate={yaw_rate:+.2f})")
+
+                turn_end = time.monotonic() + TURN_DUR
+                while time.monotonic() < turn_end:
+                    send_vel(0.0, yaw_rate)
+                    time.sleep(0.1)
+                    spin_sensors(0.05)
+
+                stop()
+                time.sleep(0.15)
+                state = State.FORWARD
+
+            # ── RECOVER ───────────────────────────────────────────────────────
+            elif state == State.RECOVER:
+                print("[Explore] RECOVER — backing up")
+                back_end = time.monotonic() + RECOVER_BACK_DUR
+                while time.monotonic() < back_end:
+                    send_vel(-0.18, 0.0)
+                    time.sleep(0.1)
+                    spin_sensors(0.05)
+                stop()
+                time.sleep(0.2)
+
+                # Turn toward the clearer side
+                dists_now = sensors.get_distances() or dists
+                left2  = dists_now.left  if dists_now.left  != float("inf") else 10.0
+                right2 = dists_now.right if dists_now.right != float("inf") else 10.0
+                yaw_rate = +0.45 if left2 >= right2 else -0.45
+                print(f"[Explore] RECOVER — turning ({'left' if yaw_rate > 0 else 'right'})")
+
+                trn_end = time.monotonic() + RECOVER_TURN_DUR
+                while time.monotonic() < trn_end:
+                    send_vel(0.0, yaw_rate)
+                    time.sleep(0.1)
+                    spin_sensors(0.05)
+
+                stop()
+                time.sleep(0.15)
+                state = State.FORWARD
+
+    except KeyboardInterrupt:
+        print("\n[Explore] Interrupted")
+    finally:
+        stop()
+        _save_results(grid, memory, time.monotonic() - start_time)
+        sensors.destroy_node()
+        sensors._lidar_node.destroy_node()
+        sensors._depth_node.destroy_node()
+        rclpy.shutdown()
+
+        if camera:
+            camera.shutdown()
+
+        print("[Explore] Standing (keepalive). Ctrl+C to exit.")
+        try:
+            while True:
+                time.sleep(1.0)
+        except KeyboardInterrupt:
+            dog.disconnect()
+
+
+# ── helpers ───────────────────────────────────────────────────────────────────
+
+def _vlm_scan(camera, vision, memory, tracker, x: float, y: float) -> None:
+    """Capture frame, ask VLM for notable objects, record in memory."""
+    frame = camera.get_frame()
+    if frame is None:
+        return
+
+    h, w, _ = frame.shape
+    # Ask Claude to identify any notable objects
+    prompt = "List any notable objects or landmarks you see (furniture, doors, stairs, signs). For each, return JSON: {\"objects\": [{\"label\": \"...\", \"box\": [x_min, y_min, x_max, y_max]}]}"
+
+    import base64, cv2, json as _json
+    _, buf = cv2.imencode(".jpg", frame)
+    b64 = base64.b64encode(buf).decode()
+
+    try:
+        resp = vision.client.messages.create(
+            model=vision.model,
+            max_tokens=300,
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b64}},
+                    {"type": "text", "text": prompt},
+                ],
+            }],
+        )
+        text = resp.content[0].text.strip()
+        if text.startswith("```"):
+            text = text.split("```")[1]
+            if text.startswith("json"):
+                text = text[4:]
+        data = _json.loads(text)
+        for obj in data.get("objects", []):
+            label = obj.get("label", "")
+            box = obj.get("box", [])
+            if label and len(box) == 4:
+                cx = ((box[0] + box[2]) / 2.0) * w
+                area = (box[2] - box[0]) * (box[3] - box[1])
+                memory.record_sighting(label, cx, w, area, tracker)
+                print(f"[VLM] Saw '{label}' at ({x:.1f}, {y:.1f})")
+    except Exception as e:
+        print(f"[VLM] Scan error: {e}")
+
+
+def _save_results(grid: CoverageGrid, memory: SpatialMemory, elapsed: float) -> None:
+    DATA_DIR.mkdir(exist_ok=True)
+    coverage_path = DATA_DIR / "coverage_map.json"
+    data = grid.to_dict()
+    data["elapsed_sec"] = round(elapsed, 1)
+    data["area_m2"] = round(grid.count() * CELL_SIZE ** 2, 1)
+    coverage_path.write_text(json.dumps(data, indent=2))
+    memory.save()
+
+    print(f"\n[Explore] Done!")
+    print(f"  Elapsed:   {elapsed:.0f}s")
+    print(f"  Cells:     {grid.count()} ({data['area_m2']} m²)")
+    print(f"  Coverage:  {coverage_path}")
+    print(memory.summary())
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,6 @@
+dog_sdk
+pyyaml
+opencv-python
+numpy
+anthropic
+# Note: rclpy and cv_bridge are assumed to be provided by the ROS2 Humble environment
