@@ -47,6 +47,7 @@ from depth_reader import DepthSubscriber, center_depth
 from dog_controller import DogController
 from lidar_reader import LidarSubscriber, SectorDistances
 from spatial_memory import PoseTracker, SpatialMemory
+from stair_climb_local_vision import stair_sig
 
 # ── tuning parameters ────────────────────────────────────────────────────────
 
@@ -77,6 +78,8 @@ FRONTIER_RADIUS = 3   # cells: how far to look for unvisited cells per direction
 
 # Stuck detection
 STUCK_TIMEOUT = 4 * 60   # seconds without new cell → give up
+STAIR_CONFIRM_FRAMES = 6
+STAIR_MIN_AREA = 0.012
 
 
 # ── coverage grid ─────────────────────────────────────────────────────────────
@@ -227,7 +230,7 @@ def choose_turn_direction(
         return "right", -0.45
 
 
-def forward_params(dists: SectorDistances) -> tuple[float, float]:
+def forward_params(dists: SectorDistances, stride_scale: float = 1.0) -> tuple[float, float]:
     """Return (vx, step_duration) based on minimum lateral clearance."""
     min_clear = min(
         dists.front if dists.front != float("inf") else 10.0,
@@ -235,11 +238,11 @@ def forward_params(dists: SectorDistances) -> tuple[float, float]:
         dists.right if dists.right != float("inf") else 10.0,
     )
     if min_clear > 2.0:
-        return VX_FAST, STEP_FAST
+        return VX_FAST * stride_scale, STEP_FAST * stride_scale
     elif min_clear > 1.2:
-        return VX_MED, STEP_MED
+        return VX_MED * stride_scale, STEP_MED * stride_scale
     else:
-        return VX_SLOW, STEP_SLOW
+        return VX_SLOW * stride_scale, STEP_SLOW * stride_scale
 
 
 # ── main ──────────────────────────────────────────────────────────────────────
@@ -265,6 +268,14 @@ def main():
         "--keepalive_interval", type=float, default=30.0,
         help="In keepalive mode, print status every N seconds (default: 30)."
     )
+    parser.add_argument(
+        "--find_stairs", action="store_true",
+        help="Stop exploration early once stairs are detected reliably."
+    )
+    parser.add_argument(
+        "--stride_scale", type=float, default=1.25,
+        help="Scale forward step speed/duration during exploration (default: 1.25)."
+    )
     args = parser.parse_args()
 
     with open(CONFIG_PATH) as f:
@@ -278,15 +289,21 @@ def main():
     # Optional VLM
     vision = None
     camera = None
-    if args.vlm:
+    if args.vlm or args.find_stairs:
         try:
             from ros2_camera import CameraClient
-            from vision_analyzer import VisionAnalyzer
             camera = CameraClient(CONFIG_PATH)
-            vision = VisionAnalyzer(CONFIG_PATH)
-            print("[VLM] Enabled — will scan for objects every 30s")
+            if args.vlm:
+                from vision_analyzer import VisionAnalyzer
+                vision = VisionAnalyzer(CONFIG_PATH)
+                print("[VLM] Enabled — will scan for objects every 30s")
+            if args.find_stairs:
+                print("[Explore] Stair finder enabled")
         except Exception as e:
-            print(f"[VLM] Disabled ({e})")
+            if args.vlm:
+                print(f"[VLM] Disabled ({e})")
+            if args.find_stairs:
+                print(f"[Explore] Stair finder disabled ({e})")
 
     rclpy.init()
     sensors = SensorNode()
@@ -350,6 +367,8 @@ def main():
     last_new_cell_time = start_time
     last_vlm_time = start_time
     vlm_interval = 30.0  # seconds between VLM scans
+    stair_seen_frames = 0
+    stair_detection = None
 
     try:
         while state != State.DONE:
@@ -383,6 +402,47 @@ def main():
                 cd = center_depth(depth_frame)
                 front = min(front, cd)
 
+            rgb_frame = None
+            if args.find_stairs:
+                try:
+                    if camera:
+                        rgb_frame = camera.get_frame()
+                except Exception:
+                    rgb_frame = None
+
+                if rgb_frame is not None:
+                    stair = stair_sig(rgb_frame, depth_frame)
+                    if stair is not None:
+                        area, cx = stair
+                        if area >= STAIR_MIN_AREA:
+                            stair_seen_frames += 1
+                            if stair_seen_frames >= STAIR_CONFIRM_FRAMES:
+                                stair_detection = {
+                                    "label": "stairs",
+                                    "area": round(float(area), 4),
+                                    "cx": round(float(cx), 4),
+                                    "pose": [round(x, 3), round(y, 3), round(yaw_deg, 2)],
+                                    "elapsed_sec": round(elapsed, 1),
+                                }
+                                memory.record_sighting(
+                                    label="stairs",
+                                    bbox_center_x=float(cx) * rgb_frame.shape[1],
+                                    image_width=rgb_frame.shape[1],
+                                    bbox_area_ratio=float(area),
+                                    pose_tracker=tracker,
+                                    distance_m=None,
+                                )
+                                print(
+                                    f"[Explore] STAIRS DETECTED area={area:.3f} cx={cx:.2f} "
+                                    f"pose=({x:.1f},{y:.1f},{yaw_deg:.0f}deg)"
+                                )
+                                state = State.DONE
+                                break
+                        else:
+                            stair_seen_frames = max(0, stair_seen_frames - 1)
+                    else:
+                        stair_seen_frames = max(0, stair_seen_frames - 1)
+
             # ── FORWARD ───────────────────────────────────────────────────────
             if state == State.FORWARD:
                 # Corner check → RECOVER
@@ -397,7 +457,7 @@ def main():
                     continue
 
                 # Move forward
-                vx, step_dur = forward_params(dists)
+                vx, step_dur = forward_params(dists, stride_scale=args.stride_scale)
                 print(
                     f"[Explore] FWD vx={vx:.2f} dur={step_dur:.1f}s | "
                     f"cells={grid.count()} front={front:.2f} L={left:.2f} R={right:.2f}"
@@ -486,6 +546,10 @@ def main():
     finally:
         stop()
         _save_results(grid, memory, time.monotonic() - start_time)
+        if stair_detection is not None:
+            (DATA_DIR / "stair_detection.json").write_text(
+                json.dumps(stair_detection, indent=2)
+            )
         sensors.destroy_node()
         sensors._lidar_node.destroy_node()
         sensors._depth_node.destroy_node()

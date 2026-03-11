@@ -17,7 +17,33 @@ PROJECT_ROOT = Path(__file__).parent.parent
 CONFIG_PATH = PROJECT_ROOT / "config" / "config.yaml"
 
 
-def load_sdk() -> tuple[DogSDK, dict]:
+def has_live_state(sdk: DogSDK) -> bool:
+    """Detect whether we received any non-default state from dog_sdk_server."""
+    state = sdk.state
+    return any(
+        [
+            bool(getattr(state, "control_mode", 0)),
+            bool(getattr(state, "motion_mode", 0)),
+            bool(getattr(state, "battery", 0)),
+            any(abs(v) > 1e-6 for v in getattr(state, "position", [])),
+            any(abs(v) > 1e-6 for v in getattr(state, "rpy", [])),
+            abs(getattr(state, "vx", 0.0)) > 1e-6,
+            abs(getattr(state, "vy", 0.0)) > 1e-6,
+            abs(getattr(state, "yaw_rate", 0.0)) > 1e-6,
+        ]
+    )
+
+
+def wait_for_live_state(sdk: DogSDK, timeout: float = 2.5) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if has_live_state(sdk):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def connect_sdk(require_live_state: bool = True) -> tuple[DogSDK, dict]:
     with open(CONFIG_PATH) as f:
         cfg = yaml.safe_load(f)
     sdk = DogSDK(
@@ -27,11 +53,40 @@ def load_sdk() -> tuple[DogSDK, dict]:
         heartbeat_interval=cfg["dog_sdk"]["heartbeat_interval"],
     )
     if not sdk.connect():
-        print("ERROR: Failed to connect to dog_sdk_server")
-        sys.exit(1)
+        raise RuntimeError("Failed to connect to dog_sdk_server")
     sdk.switch_to_sdk()
     time.sleep(0.3)
+    if require_live_state and not wait_for_live_state(sdk):
+        sdk.disconnect()
+        raise RuntimeError(
+            "Connected UDP sockets, but no live state arrived from dog_sdk_server. "
+            "Start/restart dog_sdk_server before sending motion commands."
+        )
     return sdk, cfg
+
+
+def load_sdk() -> tuple[DogSDK, dict]:
+    try:
+        return connect_sdk(require_live_state=True)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}")
+        sys.exit(1)
+
+
+def ensure_standing_for_motion(sdk: DogSDK, stand_wait: float = 2.5) -> None:
+    """Best-effort preflight before any motion/action command."""
+    time.sleep(0.8)
+    state = sdk.state
+    is_standing = getattr(state, "is_standing", None)
+    print(f"Preflight: standing={is_standing}")
+
+    if not is_standing:
+        print("Preflight: sending stand_up before motion...")
+        sdk.stand_up()
+        time.sleep(stand_wait)
+
+    sdk.move_mode()
+    time.sleep(0.5)
 
 
 def cmd_stand_up(sdk: DogSDK, _args):
@@ -64,8 +119,7 @@ def cmd_move(sdk: DogSDK, args):
     }
     vx, vy, yaw = direction_map[args.direction]
     print(f"Moving {args.direction} for {args.seconds}s at {args.speed} m/s...")
-    sdk.move_mode()
-    time.sleep(0.5)
+    ensure_standing_for_motion(sdk)
     end_time = time.time() + args.seconds
     while time.time() < end_time:
         sdk.move(vx=vx, vy=vy, yaw_rate=yaw)
@@ -77,8 +131,7 @@ def cmd_move(sdk: DogSDK, args):
 def cmd_turn(sdk: DogSDK, args):
     yaw_rate = args.speed if args.direction == "left" else -args.speed
     print(f"Turning {args.direction} for {args.seconds}s at {args.speed} rad/s...")
-    sdk.move_mode()
-    time.sleep(0.5)
+    ensure_standing_for_motion(sdk)
     end_time = time.time() + args.seconds
     while time.time() < end_time:
         sdk.move(vx=0.0, vy=0.0, yaw_rate=yaw_rate)
@@ -96,6 +149,7 @@ def cmd_action(sdk: DogSDK, args):
         "two_leg_stand": sdk.two_leg_stand,
     }
     print(f"Executing action: {args.name}...")
+    ensure_standing_for_motion(sdk)
     action_map[args.name]()
     time.sleep(3.5)
     print("Done.")

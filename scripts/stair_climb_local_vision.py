@@ -8,7 +8,9 @@
 
 import sys
 import time
+import json
 from pathlib import Path
+from datetime import datetime, timezone
 
 import cv2
 import numpy as np
@@ -26,6 +28,22 @@ STEP_GRAD_THRESH = 0.12   # 12 cm height difference per pixel row
 ROI_TOP_FRAC  = 0.40
 ROI_LEFT_FRAC = 0.0
 ROI_RIGHT_FRAC = 1.0      # use full width for depth (stairs can be anywhere)
+
+# Startup alignment before committing to the climb loop.
+ALIGN_OFFSET_THRESH = 0.08   # tighter than before — use vy for precision
+ALIGN_CONFIRM_FRAMES = 4
+SEARCH_YAW = 0.22
+ALIGN_YAW_GAIN = 0.6         # gentler yaw; vy does the heavy lateral work
+ALIGN_YAW_MAX = 0.28
+LATERAL_GAIN = 0.35          # vy = -lateral_error * LATERAL_GAIN
+LATERAL_MAX = 0.18           # m/s max lateral speed during alignment
+MIN_STAIR_WIDTH_FRAC = 0.25  # stairs must span ≥25% of image width to be valid
+CLIMB_GATE_OFFSET = 0.15     # tighter gate with vy available
+CLIMB_GATE_CLOSE_OFFSET = 0.10
+SIDE_PASS_OFFSET = 0.22
+SIDE_PASS_LIMIT = 12
+LOST_AFTER_CLOSE_LIMIT = 10
+ATTEMPT_LOG_PATH = Path(__file__).parent.parent / "data" / "stair_attempts.jsonl"
 
 
 class ImgSub(Node):
@@ -110,6 +128,149 @@ def stair_sig(frame: np.ndarray, depth_frame=None):
     return stair_sig_brightness(frame)
 
 
+def stair_bounds_depth(depth_frame: np.ndarray) -> tuple[float, float, float] | None:
+    """
+    Measure the horizontal extent of the staircase in the depth image.
+
+    Uses the same vertical-gradient edge mask as stair_sig_depth, then finds
+    the leftmost and rightmost columns that contain step-edge pixels.
+
+    Returns (cx_norm, width_frac, signal) or None:
+      cx_norm    — normalised center column [0, 1]; 0.5 = image centre
+      width_frac — fraction of image width occupied by detected steps [0, 1]
+      signal     — overall edge density (same metric as stair_sig_depth)
+
+    Use cx_norm to command lateral (vy) correction:
+      lateral_error = cx_norm - 0.5
+      vy = -lateral_error * LATERAL_GAIN   (ROS: +y = left)
+    """
+    h, w = depth_frame.shape
+    r0 = int(h * ROI_TOP_FRAC)
+    roi = depth_frame[r0:h, :]
+
+    valid_mask = (roi > 0.1) & (roi <= 50.0) & np.isfinite(roi)
+    if valid_mask.sum() < 100:
+        return None
+
+    grad = np.abs(np.diff(roi, axis=0))
+    edge_mask = (grad > STEP_GRAD_THRESH) & valid_mask[:-1, :] & valid_mask[1:, :]
+
+    signal = float(edge_mask.sum()) / edge_mask.size
+    if signal < 0.002:
+        return None
+
+    # Per-column edge count; require at least 10% of column's max to count
+    col_edges = edge_mask.sum(axis=0)
+    col_thresh = max(1, int(col_edges.max() * 0.10))
+    active_cols = np.where(col_edges >= col_thresh)[0]
+
+    if len(active_cols) < 3:
+        return None
+
+    left_col  = int(active_cols[0])
+    right_col = int(active_cols[-1])
+    cx_norm   = (left_col + right_col) / 2.0 / w
+    width_frac = (right_col - left_col) / w
+
+    return cx_norm, width_frac, signal
+
+
+def align_to_stairs(node: ImgSub, depth_node: DepthSubscriber, stop_fn, vel_fn) -> None:
+    """
+    Search for stairs and precisely center on them before climbing.
+
+    Uses stair_bounds_depth() to measure the full horizontal extent of the
+    staircase, then commands simultaneous vy (lateral crab-walk) + yaw_rate
+    to center the robot on the stair middle — not just point at it.
+
+    Confirms alignment for ALIGN_CONFIRM_FRAMES consecutive frames before
+    handing control to the climb loop.
+    """
+    print("[Stair] Searching and centering on stairs (vy + yaw)...")
+    aligned_frames = 0
+    search_dir = 1.0
+
+    while True:
+        rclpy.spin_once(node, timeout_sec=0.10)
+        rclpy.spin_once(depth_node, timeout_sec=0.05)
+        frame = node.frame
+        if frame is None:
+            continue
+
+        depth_frame = depth_node.get_frame()
+
+        # Try precise width-based centering first
+        bounds = stair_bounds_depth(depth_frame) if depth_frame is not None else None
+
+        if bounds is None:
+            # No stair detected — rotate to search
+            aligned_frames = 0
+            sig = stair_sig(frame, depth_frame)
+            if sig is not None:
+                _, cx = sig
+                search_dir = -1.0 if cx > 0.5 else 1.0
+            vel_fn(0.0, SEARCH_YAW * search_dir)
+            continue
+
+        cx_norm, width_frac, signal = bounds
+
+        # Ignore signal if staircase appears too narrow (probably side view)
+        if width_frac < MIN_STAIR_WIDTH_FRAC:
+            aligned_frames = 0
+            search_dir = -1.0 if cx_norm > 0.5 else 1.0
+            vel_fn(0.0, SEARCH_YAW * search_dir)
+            continue
+
+        # Lateral error: positive = stair centre is to the right of image centre
+        lateral_error = cx_norm - 0.5
+        # Update search direction based on stair position
+        if lateral_error > 0.05:
+            search_dir = -1.0
+        elif lateral_error < -0.05:
+            search_dir = 1.0
+
+        # Aligned enough?
+        if abs(lateral_error) <= ALIGN_OFFSET_THRESH:
+            aligned_frames += 1
+            stop_fn(0.10)
+            print(
+                f"[Stair] Centered frame {aligned_frames}/{ALIGN_CONFIRM_FRAMES} "
+                f"cx={cx_norm:.2f} width={width_frac:.2f} signal={signal:.3f}"
+            )
+            if aligned_frames >= ALIGN_CONFIRM_FRAMES:
+                print("[Stair] Stairs centered. Entering climb loop.")
+                return
+            continue
+
+        # Correct using vy (lateral) + yaw (heading)
+        aligned_frames = 0
+        # ROS convention: +vy = strafe left; stairs to right → need vy negative
+        vy  = max(-LATERAL_MAX, min(LATERAL_MAX, -lateral_error * LATERAL_GAIN))
+        yaw = max(-ALIGN_YAW_MAX, min(ALIGN_YAW_MAX, -lateral_error * ALIGN_YAW_GAIN))
+        print(
+            f"[Stair] Centering lateral_err={lateral_error:+.2f} "
+            f"vy={vy:+.2f} yaw={yaw:+.2f} width={width_frac:.2f}"
+        )
+        vel_fn(0.0, yaw, vy)
+        time.sleep(0.18)
+        stop_fn(0.08)
+
+
+def append_attempt_log(entry: dict) -> None:
+    ATTEMPT_LOG_PATH.parent.mkdir(exist_ok=True)
+    with ATTEMPT_LOG_PATH.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=True) + "\n")
+
+
+def flush_attempt_once(attempt: dict) -> None:
+    """Persist the current attempt exactly once, even if we abort early."""
+    if attempt.get("_flushed"):
+        return
+    attempt["ended_at"] = datetime.now(timezone.utc).isoformat()
+    append_attempt_log(attempt)
+    attempt["_flushed"] = True
+
+
 def main():
     script_dir = Path(__file__).parent
     project_root = script_dir.parent
@@ -144,11 +305,24 @@ def main():
     try:
         print("Standing up + move mode...")
         dog.connect_and_stand(stand_retries=3)
+        align_to_stairs(node, depth_node, stop, vel)
 
         start = time.time()
         last_area = None
         stall = 0
         osc = 1
+        close_seen = False
+        lost_after_close = 0
+        side_pass_frames = 0
+        attempt = {
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "result": "running",
+            "reason": None,
+            "max_area": 0.0,
+            "max_abs_offset": 0.0,
+            "last_seen_cx": None,
+            "events": ["aligned_before_climb"],
+        }
 
         # Run until Ctrl+C
         while True:
@@ -161,12 +335,28 @@ def main():
             depth_frame = depth_node.get_frame()
             sig = stair_sig(f, depth_frame)
             if sig is None:
+                if close_seen:
+                    lost_after_close += 1
+                    if lost_after_close >= LOST_AFTER_CLOSE_LIMIT:
+                        stop(0.15)
+                        attempt["result"] = "aborted"
+                        attempt["reason"] = "lost_stairs_after_close"
+                        attempt["events"].append("lost_stairs_after_close")
+                        flush_attempt_once(attempt)
+                        print("[Stair] Abort: lost stair signal after close approach.")
+                        break
                 vel(0.0, 0.22)  # search left
                 continue
 
             area, cx = sig
             offset = cx - 0.5
             yaw = max(-0.42, min(0.42, -offset * 1.1))
+            attempt["max_area"] = max(attempt["max_area"], float(area))
+            attempt["max_abs_offset"] = max(attempt["max_abs_offset"], abs(float(offset)))
+            attempt["last_seen_cx"] = float(cx)
+            lost_after_close = 0
+            if area >= 0.05:
+                close_seen = True
 
             if last_area is not None and area > 0.04 and abs(area - last_area) < 0.0008:
                 stall += 1
@@ -177,15 +367,41 @@ def main():
             if stall > 10:
                 unstick(yaw)
                 stall = 0
+                attempt["events"].append("unstick")
                 continue
 
             # Approach
             if area < 0.02:
+                side_pass_frames = 0
                 vel(0.18, yaw)
                 continue
             if area < 0.05:
+                side_pass_frames = 0
                 vel(0.22, yaw)
                 continue
+
+            # Hard gate: do not commit to climb pulses unless stairs are roughly centered.
+            gate_thresh = CLIMB_GATE_CLOSE_OFFSET if area >= 0.08 else CLIMB_GATE_OFFSET
+            if abs(offset) > gate_thresh:
+                side_pass_frames = side_pass_frames + 1 if abs(offset) > SIDE_PASS_OFFSET else 0
+                print(
+                    f"[Stair] Gate climb: stairs not centered yet "
+                    f"(area={area:.3f}, offset={offset:+.2f})"
+                )
+                vel(0.0, yaw)
+                time.sleep(0.18)
+                stop(0.08)
+                if side_pass_frames >= SIDE_PASS_LIMIT:
+                    stop(0.15)
+                    attempt["result"] = "aborted"
+                    attempt["reason"] = "side_pass_risk"
+                    attempt["events"].append("side_pass_risk")
+                    flush_attempt_once(attempt)
+                    print("[Stair] Abort: side-pass risk while stairs remain off-center.")
+                    break
+                continue
+
+            side_pass_frames = 0
 
             # Climb pulses
             dither = 0.10 if abs(offset) < 0.15 else 0.0
@@ -196,10 +412,19 @@ def main():
             time.sleep(0.55)
             stop(0.12)
 
+        if attempt["result"] == "running":
+            attempt["result"] = "completed_loop"
+            attempt["reason"] = "interrupted_or_external_stop"
+
     except KeyboardInterrupt:
         print("Interrupted. Stopping (keeping stand keepalive until exit)...")
         dog.stop()
+        attempt["result"] = "interrupted"
+        attempt["reason"] = "keyboard_interrupt"
+        flush_attempt_once(attempt)
     finally:
+        if "attempt" in locals():
+            flush_attempt_once(attempt)
         try:
             node.destroy_node()
             depth_node.destroy_node()
