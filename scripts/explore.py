@@ -417,6 +417,12 @@ def main():
     cliff_left_frames = 0
     cliff_right_frames = 0
 
+    # Recover oscillation control
+    recover_streak = 0
+    last_recover_time = 0.0
+    last_recover_dir = None  # "left"|"right"|None
+    last_recover_cell = None
+
     try:
         while state != State.DONE:
             spin_sensors()
@@ -607,23 +613,48 @@ def main():
 
             # ── RECOVER ───────────────────────────────────────────────────────
             elif state == State.RECOVER:
-                print("[Explore] RECOVER — backing up")
-                back_end = time.monotonic() + RECOVER_BACK_DUR
+                now = time.monotonic()
+                cur_cell = grid._to_cell(x, y)
+
+                # Detect oscillation: multiple recovers within a short time, often same cell.
+                same_cell = (last_recover_cell == cur_cell)
+                if (now - last_recover_time) < 12.0 and same_cell:
+                    recover_streak += 1
+                else:
+                    recover_streak = max(0, recover_streak - 1)
+
+                last_recover_time = now
+                last_recover_cell = cur_cell
+
+                # Back up more aggressively if we're stuck oscillating.
+                back_dur = RECOVER_BACK_DUR * (1.0 + 0.6 * min(3, recover_streak))
+                back_vx = -0.18 - 0.04 * min(3, recover_streak)
+                print(f"[Explore] RECOVER — backing up (streak={recover_streak}, dur={back_dur:.1f})")
+
+                back_end = time.monotonic() + back_dur
                 while time.monotonic() < back_end:
-                    send_vel(-0.18, 0.0)
+                    send_vel(back_vx, 0.0)
                     time.sleep(0.1)
                     spin_sensors(0.05)
                 stop()
                 time.sleep(0.2)
 
-                # Turn toward the clearer side
+                # Turn toward the clearer side; if oscillating, force a bigger turn and flip
+                # direction if we keep picking the same side.
                 dists_now = sensors.get_distances() or dists
                 left2  = dists_now.left  if dists_now.left  != float("inf") else 10.0
                 right2 = dists_now.right if dists_now.right != float("inf") else 10.0
-                yaw_rate = +0.45 if left2 >= right2 else -0.45
-                print(f"[Explore] RECOVER — turning ({'left' if yaw_rate > 0 else 'right'})")
+                side = "left" if left2 >= right2 else "right"
 
-                trn_end = time.monotonic() + RECOVER_TURN_DUR
+                if recover_streak >= 2 and last_recover_dir == side:
+                    side = "right" if side == "left" else "left"
+
+                yaw_rate = +0.55 if side == "left" else -0.55
+                turn_dur = RECOVER_TURN_DUR * (1.0 + 0.7 * min(3, recover_streak))
+                print(f"[Explore] RECOVER — turning ({side}, streak={recover_streak}, dur={turn_dur:.1f})")
+                last_recover_dir = side
+
+                trn_end = time.monotonic() + turn_dur
                 while time.monotonic() < trn_end:
                     send_vel(0.0, yaw_rate)
                     time.sleep(0.1)
