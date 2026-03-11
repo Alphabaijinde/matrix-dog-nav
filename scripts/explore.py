@@ -331,20 +331,30 @@ def main():
     memory = SpatialMemory(persist_path=str(DATA_DIR / "spatial_memory.json"))
     stuck = StuckDetector()
 
-    # Optional VLM
+    # Optional VLM / stair-finder
+    # IMPORTANT: avoid starting a ROS2 camera spinner thread unless we actually
+    # have a consumer (VLM analyzer or stair detector). Some ROS2 stacks crash
+    # when multiple executors/spinners are created.
     vision = None
     camera = None
     if args.vlm or args.find_stairs:
         try:
-            from ros2_camera import CameraClient
-            camera = CameraClient(CONFIG_PATH)
             if args.vlm:
                 from vision_analyzer import VisionAnalyzer
                 vision = VisionAnalyzer(CONFIG_PATH)
                 print("[VLM] Enabled — will scan for objects every 30s")
             if args.find_stairs:
                 print("[Explore] Stair finder enabled")
+
+            # Only start camera if at least one feature is enabled.
+            if vision is not None or args.find_stairs:
+                from ros2_camera import CameraClient
+                camera = CameraClient(CONFIG_PATH)
         except Exception as e:
+            # If VLM analyzer failed to initialize (e.g. missing API key), do not
+            # start camera threads.
+            vision = None
+            camera = None
             if args.vlm:
                 print(f"[VLM] Disabled ({e})")
             if args.find_stairs:
