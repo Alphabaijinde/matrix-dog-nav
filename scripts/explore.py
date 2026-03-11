@@ -92,6 +92,11 @@ CLIFF_FAR_M = 6.0
 CLIFF_MIN_VALID_RATIO = 0.10
 CLIFF_CONFIRM_FRAMES = 2
 
+# Stair/ledge push detection (commanded forward but not moving)
+PUSH_MIN_CMD_VX = 0.18
+PUSH_MAX_ACTUAL_VX = 0.04
+PUSH_CONFIRM_SEC = 2.0
+
 
 # ── coverage grid ─────────────────────────────────────────────────────────────
 
@@ -423,6 +428,9 @@ def main():
     last_recover_dir = None  # "left"|"right"|None
     last_recover_cell = None
 
+    # Push detection: forward commands that don't result in motion
+    push_start_time = None
+
     try:
         while state != State.DONE:
             spin_sensors()
@@ -548,6 +556,22 @@ def main():
                     state = State.RECOVER
                     continue
 
+                # Detect "pushing" (e.g., stair riser): commanded forward previously,
+                # but odom vx stays near zero for a while.
+                actual_vx = sensors.get_actual_vx()
+                if push_start_time is not None:
+                    if abs(actual_vx) <= PUSH_MAX_ACTUAL_VX:
+                        if (time.monotonic() - push_start_time) >= PUSH_CONFIRM_SEC:
+                            print(
+                                f"[Explore] PUSH DETECTED cmd_vx>={PUSH_MIN_CMD_VX:.2f} "
+                                f"but actual_vx={actual_vx:.2f} for {PUSH_CONFIRM_SEC:.1f}s → RECOVER"
+                            )
+                            push_start_time = None
+                            state = State.RECOVER
+                            continue
+                    else:
+                        push_start_time = None
+
                 # Obstacle ahead → TURN
                 if front < OBS_FRONT or left < OBS_SIDE or right < OBS_SIDE:
                     state = State.TURN
@@ -559,11 +583,26 @@ def main():
                     f"[Explore] FWD vx={vx:.2f} dur={step_dur:.1f}s | "
                     f"cells={grid.count()} front={front:.2f} L={left:.2f} R={right:.2f}"
                 )
+
+                # Arm push detector if we intend to go forward meaningfully.
+                if vx >= PUSH_MIN_CMD_VX:
+                    push_start_time = time.monotonic()
+                else:
+                    push_start_time = None
                 step_end = time.monotonic() + step_dur
                 while time.monotonic() < step_end:
                     send_vel(vx, 0.0)
                     time.sleep(0.15)
                     spin_sensors(0.05)
+
+                    # Early abort: pushing (cmd forward but odom says no)
+                    if push_start_time is not None and abs(sensors.get_actual_vx()) <= PUSH_MAX_ACTUAL_VX:
+                        if (time.monotonic() - push_start_time) >= PUSH_CONFIRM_SEC:
+                            print(
+                                f"[Explore] PUSH DETECTED mid-step actual_vx={sensors.get_actual_vx():.2f} "
+                                f"for {PUSH_CONFIRM_SEC:.1f}s → abort step"
+                            )
+                            break
 
                     # Re-check obstacles mid-step
                     dists2 = sensors.get_distances()
@@ -579,6 +618,7 @@ def main():
 
                 stop()
                 time.sleep(0.1)
+                push_start_time = None
 
                 # Update grid and tracker
                 x2, y2, yaw2 = sensors.get_pose()
