@@ -338,27 +338,29 @@ def main():
     vision = None
     camera = None
     if args.vlm or args.find_stairs:
-        try:
-            if args.vlm:
+        # Init VLM analyzer (may fail if API key missing)
+        if args.vlm:
+            try:
                 from vision_analyzer import VisionAnalyzer
                 vision = VisionAnalyzer(CONFIG_PATH)
                 print("[VLM] Enabled — will scan for objects every 30s")
-            if args.find_stairs:
-                print("[Explore] Stair finder enabled")
+            except Exception as e:
+                vision = None
+                print(f"[VLM] Disabled ({e})")
 
-            # Only start camera if at least one feature is enabled.
-            if vision is not None or args.find_stairs:
+        # Stair finder does NOT require VLM; keep it independent.
+        if args.find_stairs:
+            print("[Explore] Stair finder enabled")
+
+        # Start camera only if we have at least one consumer.
+        if vision is not None or args.find_stairs:
+            try:
                 from ros2_camera import CameraClient
                 camera = CameraClient(CONFIG_PATH)
-        except Exception as e:
-            # If VLM analyzer failed to initialize (e.g. missing API key), do not
-            # start camera threads.
-            vision = None
-            camera = None
-            if args.vlm:
-                print(f"[VLM] Disabled ({e})")
-            if args.find_stairs:
-                print(f"[Explore] Stair finder disabled ({e})")
+            except Exception as e:
+                camera = None
+                if args.find_stairs:
+                    print(f"[Explore] Stair finder disabled ({e})")
 
     if not rclpy.ok():
         rclpy.init()
