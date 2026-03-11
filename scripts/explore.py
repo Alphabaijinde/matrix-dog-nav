@@ -356,15 +356,12 @@ def main():
         spin_sensors(0.1)
         d = sensors.get_distances()
         if d is not None:
-            # Sanity check: if all sectors < 0.3m the robot is probably not
-            # standing yet — keep waiting.
-            front = d.front if d.front != float("inf") else 10.0
-            left  = d.left  if d.left  != float("inf") else 10.0
-            right = d.right if d.right != float("inf") else 10.0
-            if max(front, left, right) > 0.5:
-                break
+            # NOTE: Some sim scenes report very-close LiDAR returns (~0.25–0.35m)
+            # even when the robot is standing and able to move. The previous
+            # >0.5m clearance gate caused false startup failures.
+            break
     else:
-        print("ERROR: LiDAR not available or robot not standing")
+        print("ERROR: LiDAR not available")
         rclpy.shutdown(); return
 
     print(f"Starting exploration (max {args.duration}s, cell={CELL_SIZE}m)")
@@ -374,6 +371,12 @@ def main():
     start_time = time.monotonic()
     last_new_cell_time = start_time
     last_vlm_time = start_time
+
+    # Fast "not making progress" detection: if we keep commanding forward but
+    # the visited cell count doesn't change for too long, assume we are pushing
+    # into an obstacle (e.g. stair riser) and trigger recovery.
+    last_cells = tracker.visited_cells
+    last_cell_change_time = start_time
     vlm_interval = 30.0  # seconds between VLM scans
     stair_seen_frames = 0
     stair_detection = None
@@ -392,6 +395,17 @@ def main():
                 print("[Explore] Stuck — no new cells in 4 min")
                 state = State.DONE
                 break
+
+            # Additional faster progress guard: if the map cell count is frozen
+            # for >20s, do a recover instead of blindly pushing forward.
+            if tracker.visited_cells != last_cells:
+                last_cells = tracker.visited_cells
+                last_cell_change_time = time.monotonic()
+            elif time.monotonic() - last_cell_change_time > 20.0:
+                print(f"[Explore] No new cells for {(time.monotonic()-last_cell_change_time):.0f}s → RECOVER")
+                last_cell_change_time = time.monotonic()
+                state = State.RECOVER
+                continue
 
             dists = sensors.get_distances()
             if dists is None:
