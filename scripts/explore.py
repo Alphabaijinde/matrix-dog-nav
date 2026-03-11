@@ -46,6 +46,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 from depth_reader import DepthSubscriber, center_depth, DEPTH_MIN, DEPTH_MAX
 from dog_controller import DogController
 from lidar_reader import LidarSubscriber, SectorDistances
+from rgb_reader import RgbSubscriber
 from spatial_memory import PoseTracker, SpatialMemory
 from stair_climb_local_vision import stair_sig
 from stuck_detector import StuckDetector, StuckLevel
@@ -174,9 +175,10 @@ class SensorNode(Node):
         self._odom_sub = self.create_subscription(
             Odometry, "/odom/mujoco_odom", self._odom_cb, 10
         )
-        # Delegate lidar/depth to their own subscriber nodes
+        # Delegate lidar/depth/rgb to their own subscriber nodes
         self._lidar_node = LidarSubscriber()
         self._depth_node = DepthSubscriber()
+        self._rgb_node = RgbSubscriber()
 
     def _odom_cb(self, msg: Odometry) -> None:
         pos = msg.pose.pose.position
@@ -200,6 +202,9 @@ class SensorNode(Node):
 
     def get_depth_frame(self) -> Optional[np.ndarray]:
         return self._depth_node.get_frame()
+
+    def get_rgb_frame(self) -> Optional[np.ndarray]:
+        return self._rgb_node.get_frame()
 
 
 # ── state machine ─────────────────────────────────────────────────────────────
@@ -331,36 +336,19 @@ def main():
     memory = SpatialMemory(persist_path=str(DATA_DIR / "spatial_memory.json"))
     stuck = StuckDetector()
 
-    # Optional VLM / stair-finder
-    # IMPORTANT: avoid starting a ROS2 camera spinner thread unless we actually
-    # have a consumer (VLM analyzer or stair detector). Some ROS2 stacks crash
-    # when multiple executors/spinners are created.
+    # Optional VLM (semantic memory)
     vision = None
-    camera = None
-    if args.vlm or args.find_stairs:
-        # Init VLM analyzer (may fail if API key missing)
-        if args.vlm:
-            try:
-                from vision_analyzer import VisionAnalyzer
-                vision = VisionAnalyzer(CONFIG_PATH)
-                print("[VLM] Enabled — will scan for objects every 30s")
-            except Exception as e:
-                vision = None
-                print(f"[VLM] Disabled ({e})")
+    if args.vlm:
+        try:
+            from vision_analyzer import VisionAnalyzer
+            vision = VisionAnalyzer(CONFIG_PATH)
+            print("[VLM] Enabled — will scan for objects every 30s")
+        except Exception as e:
+            vision = None
+            print(f"[VLM] Disabled ({e})")
 
-        # Stair finder does NOT require VLM; keep it independent.
-        if args.find_stairs:
-            print("[Explore] Stair finder enabled")
-
-        # Start camera only if we have at least one consumer.
-        if vision is not None or args.find_stairs:
-            try:
-                from ros2_camera import CameraClient
-                camera = CameraClient(CONFIG_PATH)
-            except Exception as e:
-                camera = None
-                if args.find_stairs:
-                    print(f"[Explore] Stair finder disabled ({e})")
+    if args.find_stairs:
+        print("[Explore] Stair finder enabled")
 
     if not rclpy.ok():
         rclpy.init()
@@ -370,6 +358,7 @@ def main():
         rclpy.spin_once(sensors, timeout_sec=timeout)
         rclpy.spin_once(sensors._lidar_node, timeout_sec=timeout)
         rclpy.spin_once(sensors._depth_node, timeout_sec=timeout)
+        rclpy.spin_once(sensors._rgb_node, timeout_sec=timeout)
 
     def send_vel(vx: float, yaw_rate: float) -> None:
         dog._send({"type": "velocity", "vx": float(vx), "vy": 0.0,
@@ -522,11 +511,7 @@ def main():
 
             rgb_frame = None
             if args.find_stairs:
-                try:
-                    if camera:
-                        rgb_frame = camera.get_frame()
-                except Exception:
-                    rgb_frame = None
+                rgb_frame = sensors.get_rgb_frame()
 
                 if rgb_frame is not None:
                     stair = stair_sig(rgb_frame, depth_frame)
@@ -730,10 +715,10 @@ def main():
         sensors.destroy_node()
         sensors._lidar_node.destroy_node()
         sensors._depth_node.destroy_node()
+        sensors._rgb_node.destroy_node()
         rclpy.shutdown()
 
-        if camera:
-            camera.shutdown()
+        # rgb is handled by SensorNode spinner; no extra shutdown needed
 
         if not args.keepalive:
             # Default behavior: exit cleanly to avoid misleading observers.
