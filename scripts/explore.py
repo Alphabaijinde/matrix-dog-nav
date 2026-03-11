@@ -378,7 +378,7 @@ def main():
     # Fast "not making progress" detection: if we keep commanding forward but
     # the visited cell count doesn't change for too long, assume we are pushing
     # into an obstacle (e.g. stair riser) and trigger recovery.
-    last_cells = tracker.visited_cells
+    last_cells = grid.count()
     last_cell_change_time = start_time
     vlm_interval = 30.0  # seconds between VLM scans
     stair_seen_frames = 0
@@ -401,8 +401,9 @@ def main():
 
             # Additional faster progress guard: if the map cell count is frozen
             # for >20s, do a recover instead of blindly pushing forward.
-            if tracker.visited_cells != last_cells:
-                last_cells = tracker.visited_cells
+            cur_cells = grid.count()
+            if cur_cells != last_cells:
+                last_cells = cur_cells
                 last_cell_change_time = time.monotonic()
             elif time.monotonic() - last_cell_change_time > 20.0:
                 print(f"[Explore] No new cells for {(time.monotonic()-last_cell_change_time):.0f}s → RECOVER")
