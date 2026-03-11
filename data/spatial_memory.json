@@ -1,1 +1,35 @@
-[]
+[
+  {
+    "label": "stairs",
+    "robot_x": 0.7810203982122441,
+    "robot_y": -3.775613415098736,
+    "robot_heading": -1.559559589746641,
+    "world_bearing": -1.6016958671588748,
+    "distance_estimate": 8.33332073092935,
+    "bbox_center_x_norm": 0.4655109877126654,
+    "bbox_area_ratio": 0.014400043554006968,
+    "timestamp": 1773229138.7236207
+  },
+  {
+    "label": "stairs",
+    "robot_x": 8.343350394177673,
+    "robot_y": 0.31730087311511374,
+    "robot_heading": 2.5765688873813577,
+    "world_bearing": 2.5160055297520754,
+    "distance_estimate": 6.811428222695855,
+    "bbox_center_x_norm": 0.45042821735286687,
+    "bbox_area_ratio": 0.02155378919860627,
+    "timestamp": 1773229270.4047277
+  },
+  {
+    "label": "stairs",
+    "robot_x": 4.645523289828991,
+    "robot_y": 0.6612303779794845,
+    "robot_heading": 0.9921735960873763,
+    "world_bearing": 0.8502157800403665,
+    "distance_estimate": 7.156913903365726,
+    "bbox_center_x_norm": 0.3838059467373118,
+    "bbox_area_ratio": 0.01952308362369338,
+    "timestamp": 1773234499.281965
+  }
+]

@@ -419,9 +419,10 @@ def main():
     except KeyboardInterrupt:
         print("Interrupted. Stopping (keeping stand keepalive until exit)...")
         dog.stop()
-        attempt["result"] = "interrupted"
-        attempt["reason"] = "keyboard_interrupt"
-        flush_attempt_once(attempt)
+        if "attempt" in locals():
+            attempt["result"] = "interrupted"
+            attempt["reason"] = "keyboard_interrupt"
+            flush_attempt_once(attempt)
     finally:
         if "attempt" in locals():
             flush_attempt_once(attempt)
