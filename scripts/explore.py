@@ -43,7 +43,7 @@ DATA_DIR = PROJECT_ROOT / "data"
 
 sys.path.insert(0, str(SCRIPT_DIR))
 
-from depth_reader import DepthSubscriber, center_depth
+from depth_reader import DepthSubscriber, center_depth, DEPTH_MIN, DEPTH_MAX
 from dog_controller import DogController
 from lidar_reader import LidarSubscriber, SectorDistances
 from spatial_memory import PoseTracker, SpatialMemory
@@ -84,6 +84,13 @@ FRONTIER_RADIUS = 3   # cells: how far to look for unvisited cells per direction
 STUCK_TIMEOUT = 4 * 60   # seconds without new cell → give up
 STAIR_CONFIRM_FRAMES = 6
 STAIR_MIN_AREA = 0.012
+
+# Cliff / stair-edge guard (depth-based)
+# If the bottom-left or bottom-right region has mostly "no return" or very-far
+# depth, we may be near a drop (e.g., stair side) → turn away.
+CLIFF_FAR_M = 6.0
+CLIFF_MIN_VALID_RATIO = 0.10
+CLIFF_CONFIRM_FRAMES = 2
 
 
 # ── coverage grid ─────────────────────────────────────────────────────────────
@@ -197,6 +204,29 @@ class State(Enum):
     TURN     = auto()
     RECOVER  = auto()
     DONE     = auto()
+
+
+def _region_depth(frame, y0, y1, x0, x1):
+    roi = frame[y0:y1, x0:x1]
+    valid = roi[(roi > DEPTH_MIN) & (roi <= DEPTH_MAX) & np.isfinite(roi)]
+    if valid.size == 0:
+        return float('inf'), 0.0
+    return float(np.median(valid)), float(valid.size / roi.size)
+
+
+def cliff_risk(depth_frame: Optional[np.ndarray]) -> tuple[bool, bool]:
+    """Return (left_risk, right_risk) based on bottom-image depth."""
+    if depth_frame is None:
+        return False, False
+    h, w = depth_frame.shape
+    # Bottom band is most relevant for foot placement / ledges
+    y0, y1 = int(h * 0.65), int(h * 0.95)
+    # Use outer quarters to detect side drops
+    l_med, l_ratio = _region_depth(depth_frame, y0, y1, int(w*0.00), int(w*0.25))
+    r_med, r_ratio = _region_depth(depth_frame, y0, y1, int(w*0.75), int(w*1.00))
+    left_risk = (l_ratio < CLIFF_MIN_VALID_RATIO) or (l_med >= CLIFF_FAR_M)
+    right_risk = (r_ratio < CLIFF_MIN_VALID_RATIO) or (r_med >= CLIFF_FAR_M)
+    return left_risk, right_risk
 
 
 def choose_turn_direction(
@@ -384,6 +414,9 @@ def main():
     stair_seen_frames = 0
     stair_detection = None
 
+    cliff_left_frames = 0
+    cliff_right_frames = 0
+
     try:
         while state != State.DONE:
             spin_sensors()
@@ -439,11 +472,26 @@ def main():
             left  = dists.left  if dists.left  != float("inf") else 10.0
             right = dists.right if dists.right != float("inf") else 10.0
 
-            # Supplement front reading with depth center
+            # Supplement front reading with depth center + cliff guard
             depth_frame = sensors.get_depth_frame()
             if depth_frame is not None:
                 cd = center_depth(depth_frame)
                 front = min(front, cd)
+
+            left_cliff, right_cliff = cliff_risk(depth_frame)
+            cliff_left_frames = (cliff_left_frames + 1) if left_cliff else max(0, cliff_left_frames - 1)
+            cliff_right_frames = (cliff_right_frames + 1) if right_cliff else max(0, cliff_right_frames - 1)
+
+            # If we might be at a side drop (stair edge), turn away immediately.
+            if (cliff_left_frames >= CLIFF_CONFIRM_FRAMES) or (cliff_right_frames >= CLIFF_CONFIRM_FRAMES):
+                side = "right" if cliff_left_frames >= CLIFF_CONFIRM_FRAMES else "left"
+                print(f"[Explore] CLIFF RISK on {('left' if side=='right' else 'right')} → TURN {side}")
+                state = State.TURN
+                # Bias the turn decision by making the risky side look "too close"
+                if side == "right":
+                    left = min(left, OBS_SIDE * 0.5)
+                else:
+                    right = min(right, OBS_SIDE * 0.5)
 
             rgb_frame = None
             if args.find_stairs:
