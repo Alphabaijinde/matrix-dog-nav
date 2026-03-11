@@ -124,6 +124,22 @@ python -u scripts/explore.py --duration 900 --keepalive --find_stairs
 - In `--find_stairs` mode, exploration stops early only after stairs are detected
   reliably across multiple frames; a single noisy sighting is ignored.
 
+## Stuck Detection (explore.py)
+
+`explore.py` now integrates velocity-based stuck detection via `StuckDetector`.
+Instead of waiting 4 minutes without a new coverage cell, it compares commanded
+vs actual velocity from odometry every control cycle:
+
+| Level | Threshold | Response |
+|-------|-----------|----------|
+| MINOR | 2s stuck | Small yaw nudge (0.3 rad/s × 0.4s), then continue |
+| MODERATE | 5s stuck | → `RECOVER` state (back up + turn) |
+| SEVERE | 10s stuck | → `RECOVER` state |
+| CRITICAL | 20s stuck | → `RECOVER` state |
+
+The 4-minute coverage-timeout fallback remains as a last resort (e.g. if odom
+is unavailable or the robot is spinning in place visiting no new cells).
+
 ## Stair Climb
 
 Recommended stair workflow:
@@ -139,11 +155,18 @@ python -u scripts/stair_climb_local_vision.py
 ```
 
 `stair_climb_local_vision.py` now performs a startup alignment phase before the
-main climb loop: it searches for the stair signature, rotates until the stairs
-are roughly centered, confirms alignment for several frames, and only then
-starts the approach/climb pulses.
+main climb loop. It uses depth gradient edge detection to measure the full
+horizontal extent of the staircase (`stair_bounds_depth`), then commands
+simultaneous **vy (lateral crab-walk) + yaw_rate** to center the robot on the
+stair middle before climbing.
 
-Additional hard guards now apply during the climb:
+Alignment parameters:
+- Lateral correction: `vy = -(cx_norm - 0.5) × 0.35`, capped at ±0.18 m/s
+- Yaw correction: gain 0.6, max ±0.28 rad/s (supporting role)
+- Alignment confirmed for 4 consecutive frames within ±0.08 of center
+- Stairs must span ≥25% of image width to be valid (avoids side-view false positives)
+
+Additional hard guards apply during the climb:
 - If the stairs are still too far off-center, the script refuses to enter climb pulses.
 - If the stairs were close and then disappear for too long, the script aborts instead of continuing blindly.
 - If the robot keeps approaching from the side with a large offset, the script aborts with a side-pass risk.

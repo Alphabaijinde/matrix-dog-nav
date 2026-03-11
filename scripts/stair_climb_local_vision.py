@@ -285,8 +285,8 @@ def main():
     depth_node = DepthSubscriber()
     print(f"Subscribed to {topic} + depth")
 
-    def vel(vx: float, yaw: float):
-        dog._send({"type": "velocity", "vx": float(vx), "vy": 0.0, "yaw_rate": float(yaw)})
+    def vel(vx: float, yaw: float, vy: float = 0.0):
+        dog._send({"type": "velocity", "vx": float(vx), "vy": float(vy), "yaw_rate": float(yaw)})
 
     def stop(t: float = 0.15):
         vel(0.0, 0.0)

@@ -48,6 +48,7 @@ from dog_controller import DogController
 from lidar_reader import LidarSubscriber, SectorDistances
 from spatial_memory import PoseTracker, SpatialMemory
 from stair_climb_local_vision import stair_sig
+from stuck_detector import StuckDetector, StuckLevel
 
 # ── tuning parameters ────────────────────────────────────────────────────────
 
@@ -151,6 +152,7 @@ class SensorNode(Node):
         self._x: float = 0.0
         self._y: float = 0.0
         self._yaw: float = 0.0
+        self._actual_vx: float = 0.0
         self._distances: Optional[SectorDistances] = None
         self._depth_frame: Optional[np.ndarray] = None
 
@@ -170,9 +172,13 @@ class SensorNode(Node):
         siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
         cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
         self._yaw = math.atan2(siny_cosp, cosy_cosp)
+        self._actual_vx = msg.twist.twist.linear.x
 
     def get_pose(self) -> tuple[float, float, float]:
         return self._x, self._y, self._yaw
+
+    def get_actual_vx(self) -> float:
+        return self._actual_vx
 
     def get_distances(self) -> Optional[SectorDistances]:
         return self._lidar_node.get_distances()
@@ -285,6 +291,7 @@ def main():
     grid = CoverageGrid()
     tracker = PoseTracker()
     memory = SpatialMemory(persist_path=str(DATA_DIR / "spatial_memory.json"))
+    stuck = StuckDetector()
 
     # Optional VLM
     vision = None
@@ -317,6 +324,7 @@ def main():
         dog._send({"type": "velocity", "vx": float(vx), "vy": 0.0,
                    "yaw_rate": float(yaw_rate)})
         tracker.update(vx, 0.0, yaw_rate)
+        stuck.notify_cmd(vx, 0.0, yaw_rate)
 
     def stop() -> None:
         send_vel(0.0, 0.0)
@@ -389,6 +397,23 @@ def main():
             if dists is None:
                 time.sleep(0.1)
                 continue
+
+            stuck.update_actual(sensors.get_actual_vx())
+            stuck_level = stuck.check()
+            if stuck_level >= StuckLevel.MODERATE:
+                dur = stuck.stuck_duration()
+                print(f"[Explore] Stuck {stuck_level.name} ({dur:.1f}s) → RECOVER")
+                stuck.reset()
+                state = State.RECOVER
+                continue
+            elif stuck_level == StuckLevel.MINOR:
+                # Small yaw nudge to break contact, then continue
+                dur = stuck.stuck_duration()
+                print(f"[Explore] Stuck MINOR ({dur:.1f}s) — nudging")
+                send_vel(0.0, 0.30)
+                time.sleep(0.4)
+                send_vel(0.0, 0.0)
+                stuck.reset()
 
             x, y, yaw = sensors.get_pose()
             yaw_deg = math.degrees(yaw)
@@ -511,6 +536,7 @@ def main():
 
                 stop()
                 time.sleep(0.15)
+                stuck.reset()
                 state = State.FORWARD
 
             # ── RECOVER ───────────────────────────────────────────────────────
@@ -539,6 +565,7 @@ def main():
 
                 stop()
                 time.sleep(0.15)
+                stuck.reset()
                 state = State.FORWARD
 
     except KeyboardInterrupt:
