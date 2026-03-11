@@ -350,7 +350,8 @@ def main():
             if args.find_stairs:
                 print(f"[Explore] Stair finder disabled ({e})")
 
-    rclpy.init()
+    if not rclpy.ok():
+        rclpy.init()
     sensors = SensorNode()
 
     def spin_sensors(timeout: float = 0.05) -> None:
