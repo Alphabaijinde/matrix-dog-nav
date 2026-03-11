@@ -53,23 +53,26 @@ from stuck_detector import StuckDetector, StuckLevel
 # ── tuning parameters ────────────────────────────────────────────────────────
 
 # Obstacle thresholds (metres)
-OBS_FRONT = 0.65      # start turning
-OBS_SIDE  = 0.45      # side too close
-COR_FRONT = 0.40      # cornered (front)
-COR_SIDE  = 0.35      # cornered (both sides)
+# Aggressive profile: turn later (smaller thresholds) to keep forward momentum.
+OBS_FRONT = 0.55      # start turning
+OBS_SIDE  = 0.40      # side too close
+COR_FRONT = 0.34      # cornered (front)
+COR_SIDE  = 0.30      # cornered (both sides)
 
 # Forward speeds (m/s) based on minimum clearance
-VX_FAST   = 0.35      # clearance > 2.0 m
-VX_MED    = 0.28      # clearance 1.2~2.0 m
-VX_SLOW   = 0.20      # clearance < 1.2 m
+# Aggressive profile: faster cruise.
+VX_FAST   = 0.45      # clearance > 2.0 m
+VX_MED    = 0.35      # clearance 1.2~2.0 m
+VX_SLOW   = 0.25      # clearance < 1.2 m
 
 # Step durations (seconds)
-STEP_FAST = 3.0
-STEP_MED  = 2.4
-STEP_SLOW = 1.6
-TURN_DUR  = 1.4       # turn step duration
-RECOVER_BACK_DUR  = 1.6
-RECOVER_TURN_DUR  = 1.2
+# Aggressive profile: longer forward bursts for faster coverage.
+STEP_FAST = 3.8
+STEP_MED  = 3.0
+STEP_SLOW = 2.0
+TURN_DUR  = 1.2       # turn step duration
+RECOVER_BACK_DUR  = 2.2
+RECOVER_TURN_DUR  = 1.6
 
 # Coverage grid
 CELL_SIZE = 0.5       # metres per cell
