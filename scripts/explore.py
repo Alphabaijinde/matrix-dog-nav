@@ -424,6 +424,10 @@ def main():
     cliff_left_frames = 0
     cliff_right_frames = 0
 
+    # Odom/cell debug printing
+    last_odom_print_t = 0.0
+    last_odom_cell = None
+
     # Recover oscillation control
     recover_streak = 0
     last_recover_time = 0.0
@@ -484,6 +488,17 @@ def main():
 
             x, y, yaw = sensors.get_pose()
             yaw_deg = math.degrees(yaw)
+
+            # Debug: print odom→cell mapping periodically and on cell change
+            cur_cell = grid._to_cell(x, y)
+            now_t = time.monotonic()
+            if (cur_cell != last_odom_cell) or (now_t - last_odom_print_t >= 2.0):
+                last_odom_cell = cur_cell
+                last_odom_print_t = now_t
+                print(
+                    f"[Odom] x={x:.2f} y={y:.2f} yaw={yaw_deg:.0f}deg "
+                    f"cell=({cur_cell[0]},{cur_cell[1]}) actual_vx={sensors.get_actual_vx():.2f}"
+                )
             front = dists.front if dists.front != float("inf") else 10.0
             left  = dists.left  if dists.left  != float("inf") else 10.0
             right = dists.right if dists.right != float("inf") else 10.0
