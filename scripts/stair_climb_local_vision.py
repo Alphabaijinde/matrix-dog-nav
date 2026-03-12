@@ -58,6 +58,7 @@ class ImgSub(Node):
         self._x = 0.0
         self._y = 0.0
         self._yaw = 0.0
+        self._have_odom = False
         self._odom_sub = self.create_subscription(Odometry, "/odom/mujoco_odom", self.odom_cb, 10)
 
     def cb(self, msg: CompressedImage):
@@ -74,35 +75,13 @@ class ImgSub(Node):
         siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
         cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
         self._yaw = float(np.arctan2(siny_cosp, cosy_cosp))
+        self._have_odom = True
+
+    def have_odom(self) -> bool:
+        return bool(self._have_odom)
 
     def get_pose(self) -> tuple[float, float, float]:
         return self._x, self._y, self._yaw
-
-
-class OdomSub(Node):
-    """Minimal odom subscriber to provide a consistent pose for SpatialMemory."""
-
-    def __init__(self):
-        super().__init__("stair_odom")
-        self._x = 0.0
-        self._y = 0.0
-        self._yaw = 0.0
-        self._have = False
-        self._sub = self.create_subscription(Odometry, "/odom/mujoco_odom", self._cb, 10)
-
-    def _cb(self, msg: Odometry):
-        pos = msg.pose.pose.position
-        q = msg.pose.pose.orientation
-        self._x = float(pos.x)
-        self._y = float(pos.y)
-        # yaw from quaternion
-        siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
-        cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
-        self._yaw = float(np.arctan2(siny_cosp, cosy_cosp))
-        self._have = True
-
-    def get_pose(self):
-        return self._x, self._y, self._yaw, self._have
 
 
 def stair_sig_depth(depth_frame: np.ndarray):
@@ -389,8 +368,9 @@ def main():
                 continue
 
             # Sync pose tracker from odom so SpatialMemory is consistent.
-            ox, oy, oyaw = node.get_pose()
-            tracker.set_pose(ox, oy, oyaw)
+            if node.have_odom():
+                ox, oy, oyaw = node.get_pose()
+                tracker.set_pose(ox, oy, oyaw)
 
             depth_frame = depth_node.get_frame()
             sig = stair_sig(f, depth_frame)
@@ -421,15 +401,16 @@ def main():
             yaw = max(-0.42, min(0.42, -offset * 1.1))
 
             # Record/update spatial memory for stairs using current odom pose.
-            h, w, _ = f.shape
-            memory.record_sighting(
-                label="stairs",
-                bbox_center_x=float(cx) * w,
-                image_width=w,
-                bbox_area_ratio=float(area),
-                pose_tracker=tracker,
-                distance_m=None,
-            )
+            if node.have_odom():
+                h, w, _ = f.shape
+                memory.record_sighting(
+                    label="stairs",
+                    bbox_center_x=float(cx) * w,
+                    image_width=w,
+                    bbox_area_ratio=float(area),
+                    pose_tracker=tracker,
+                    distance_m=None,
+                )
             attempt["max_area"] = max(attempt["max_area"], float(area))
             attempt["max_abs_offset"] = max(attempt["max_abs_offset"], abs(float(offset)))
             attempt["last_seen_cx"] = float(cx)
