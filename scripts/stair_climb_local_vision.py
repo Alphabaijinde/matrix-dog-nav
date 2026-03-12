@@ -504,15 +504,20 @@ def main():
             side_pass_frames = 0
 
             # Climb pulses
-            # If steps are slightly higher, we need a bit more impulse: higher vx
-            # and a slightly longer push, while keeping short closed-loop bursts.
+            # If steps are higher, we need more impulse. Scale pulse when we're
+            # confidently close (area high) to avoid aggressive far-field pushes.
             dither = 0.10 if abs(offset) < 0.15 else 0.0
             yaw2 = yaw + dither * osc
             osc *= -1
 
-            vel(0.44, yaw2)
-            time.sleep(0.72)
-            stop(0.14)
+            if area >= 0.10:
+                vx_p, t_p, t_stop = 0.52, 0.85, 0.16
+            else:
+                vx_p, t_p, t_stop = 0.44, 0.72, 0.14
+
+            vel(vx_p, yaw2)
+            time.sleep(t_p)
+            stop(t_stop)
 
         if attempt["result"] == "running":
             attempt["result"] = "completed_loop"
