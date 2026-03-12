@@ -22,6 +22,7 @@ from nav_msgs.msg import Odometry
 sys.path.insert(0, str(Path(__file__).parent))
 from depth_reader import DepthSubscriber
 from dog_controller import DogController
+from lidar_reader import LidarSubscriber
 from spatial_memory import SpatialMemory, PoseTracker
 
 # Depth gradient threshold: vertical depth change > this → step edge (metres)
@@ -207,7 +208,13 @@ def stair_bounds_depth(depth_frame: np.ndarray) -> tuple[float, float, float] | 
     return cx_norm, width_frac, signal
 
 
-def align_to_stairs(node: ImgSub, depth_node: DepthSubscriber, stop_fn, vel_fn) -> None:
+def align_to_stairs(
+    node: ImgSub,
+    depth_node: DepthSubscriber,
+    lidar_node: LidarSubscriber,
+    stop_fn,
+    vel_fn,
+) -> None:
     """
     Search for stairs and precisely center on them before climbing.
 
@@ -225,6 +232,26 @@ def align_to_stairs(node: ImgSub, depth_node: DepthSubscriber, stop_fn, vel_fn) 
     while True:
         rclpy.spin_once(node, timeout_sec=0.10)
         rclpy.spin_once(depth_node, timeout_sec=0.05)
+        rclpy.spin_once(lidar_node, timeout_sec=0.05)
+
+        # Basic collision guard while searching/centering.
+        dists = lidar_node.get_distances()
+        if dists is not None:
+            front = dists.front if dists.front != float("inf") else 10.0
+            left = dists.left if dists.left != float("inf") else 10.0
+            right = dists.right if dists.right != float("inf") else 10.0
+            if front < 0.45 or left < 0.32 or right < 0.32:
+                print(f"[Stair] LIDAR GUARD front={front:.2f} L={left:.2f} R={right:.2f} → backing off")
+                stop_fn(0.10)
+                vel_fn(-0.18, 0.0, 0.0)
+                time.sleep(0.9)
+                stop_fn(0.10)
+                # small turn away from the closer side
+                yaw = 0.28 if left < right else -0.28
+                vel_fn(0.0, yaw, 0.0)
+                time.sleep(0.7)
+                stop_fn(0.10)
+
         frame = node.frame
         if frame is None:
             continue
@@ -315,7 +342,8 @@ def main():
     topic = dog.config["ros2"]["camera_topic"]
     node = ImgSub(topic)
     depth_node = DepthSubscriber()
-    print(f"Subscribed to {topic} + depth")
+    lidar_node = LidarSubscriber()
+    print(f"Subscribed to {topic} + depth + lidar")
 
     tracker = PoseTracker()
     memory = SpatialMemory(persist_path=str(project_root / "data" / "spatial_memory.json"))
@@ -340,7 +368,7 @@ def main():
     try:
         print("Standing up + move mode...")
         dog.connect_and_stand(stand_retries=3)
-        align_to_stairs(node, depth_node, stop, vel)
+        align_to_stairs(node, depth_node, lidar_node, stop, vel)
 
         start = time.time()
         last_area = None
@@ -363,9 +391,21 @@ def main():
         while True:
             rclpy.spin_once(node, timeout_sec=0.10)
             rclpy.spin_once(depth_node, timeout_sec=0.05)
+            rclpy.spin_once(lidar_node, timeout_sec=0.05)
             f = node.frame
             if f is None:
                 continue
+
+            # Safety: avoid pushing into walls during approach/climb.
+            dists = lidar_node.get_distances()
+            if dists is not None:
+                front = dists.front if dists.front != float("inf") else 10.0
+                left = dists.left if dists.left != float("inf") else 10.0
+                right = dists.right if dists.right != float("inf") else 10.0
+                if front < 0.38 or left < 0.28 or right < 0.28:
+                    print(f"[Stair] LIDAR GUARD front={front:.2f} L={left:.2f} R={right:.2f} → unstick")
+                    unstick(+0.25 if left < right else -0.25)
+                    continue
 
             # Sync pose tracker from odom so SpatialMemory is consistent.
             if node.have_odom():
