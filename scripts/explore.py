@@ -50,6 +50,7 @@ from rgb_reader import RgbSubscriber
 from spatial_memory import PoseTracker, SpatialMemory
 from stair_climb_local_vision import stair_sig
 from stuck_detector import StuckDetector, StuckLevel
+from occupancy_grid import OccupancyGrid, world_to_cell
 
 # ── tuning parameters ────────────────────────────────────────────────────────
 
@@ -93,10 +94,23 @@ CLIFF_FAR_M = 6.0
 CLIFF_MIN_VALID_RATIO = 0.10
 CLIFF_CONFIRM_FRAMES = 2
 
+# When cliff risk is detected, mark a local "danger" buffer in reachability map
+# so reachable coverage ignores areas that are unsafe (e.g., stair edges).
+DANGER_RADIUS_CELLS = 2
+
 # Stair/ledge push detection (commanded forward but not moving)
 PUSH_MIN_CMD_VX = 0.18
 PUSH_MAX_ACTUAL_VX = 0.04
 PUSH_CONFIRM_SEC = 2.0
+
+# Bridge/stair traversal (cautious)
+TRAVERSAL_CHECK_INTERVAL = 2.0  # seconds between stair-sig checks
+TRAVERSAL_MIN_AREA = 0.010
+TRAVERSAL_MAX_CX_ERR = 0.30
+TRAVERSAL_ALIGN_YAW_GAIN = 0.9
+TRAVERSAL_ALIGN_YAW_MAX = 0.35
+TRAVERSAL_VX = 0.14
+TRAVERSAL_SEC = 5.0
 
 
 # ── coverage grid ─────────────────────────────────────────────────────────────
@@ -199,6 +213,9 @@ class SensorNode(Node):
 
     def get_distances(self) -> Optional[SectorDistances]:
         return self._lidar_node.get_distances()
+
+    def get_lidar_points_xy(self) -> Optional[list[tuple[float, float]]]:
+        return self._lidar_node.get_points_xy()
 
     def get_depth_frame(self) -> Optional[np.ndarray]:
         return self._depth_node.get_frame()
@@ -322,6 +339,13 @@ def main():
         help="Stop exploration early once stairs are detected reliably."
     )
     parser.add_argument(
+        "--traverse_stairs", action="store_true",
+        help=(
+            "When stairs/bridge-like pattern is detected, attempt a cautious traversal "
+            "(align + slow forward) and then continue exploring."
+        ),
+    )
+    parser.add_argument(
         "--stride_scale", type=float, default=1.25,
         help="Scale forward step speed/duration during exploration (default: 1.25)."
     )
@@ -332,6 +356,9 @@ def main():
 
     dog = DogController(CONFIG_PATH)
     grid = CoverageGrid()
+    occ = OccupancyGrid(cell_size=CELL_SIZE)
+    start_cell: tuple[int, int] | None = None
+
     tracker = PoseTracker()
     memory = SpatialMemory(persist_path=str(DATA_DIR / "spatial_memory.json"))
     stuck = StuckDetector()
@@ -349,6 +376,8 @@ def main():
 
     if args.find_stairs:
         print("[Explore] Stair finder enabled")
+    if args.traverse_stairs:
+        print("[Explore] Stair/bridge traversal enabled")
 
     if not rclpy.ok():
         rclpy.init()
@@ -437,6 +466,9 @@ def main():
     # Push detection: forward commands that don't result in motion
     push_start_time = None
 
+    # Traversal loop control
+    last_traversal_check_t = 0.0
+
     try:
         while state != State.DONE:
             spin_sensors()
@@ -489,6 +521,22 @@ def main():
             x, y, yaw = sensors.get_pose()
             yaw_deg = math.degrees(yaw)
 
+            # Initialize start cell for reachable-coverage metrics.
+            if start_cell is None:
+                start_cell = world_to_cell(x, y, CELL_SIZE)
+
+            # Update occupancy/free-space estimate from LiDAR points.
+            pts = sensors.get_lidar_points_xy()
+            if pts is not None:
+                occ.observe_lidar_points(
+                    robot_x=x,
+                    robot_y=y,
+                    robot_yaw=yaw,
+                    points_xy=pts,
+                    r_max=10.0,
+                    occ_padding_m=0.10,
+                )
+
             # Debug: print odom→cell mapping periodically and on cell change
             cur_cell = grid._to_cell(x, y)
             now_t = time.monotonic()
@@ -513,10 +561,51 @@ def main():
             cliff_left_frames = (cliff_left_frames + 1) if left_cliff else max(0, cliff_left_frames - 1)
             cliff_right_frames = (cliff_right_frames + 1) if right_cliff else max(0, cliff_right_frames - 1)
 
+            # Stair/bridge traversal check (uses RGB+depth signature).
+            # In this map, "stairs" may actually indicate a bridge on flat ground.
+            if args.traverse_stairs and (time.monotonic() - last_traversal_check_t >= TRAVERSAL_CHECK_INTERVAL):
+                last_traversal_check_t = time.monotonic()
+                rgb_frame = sensors.get_rgb_frame()
+                if rgb_frame is not None:
+                    sig = stair_sig(rgb_frame, depth_frame)
+                    if sig is not None:
+                        area, cx = sig
+                        cx_err = float(cx) - 0.5
+                        if area >= TRAVERSAL_MIN_AREA and abs(cx_err) <= TRAVERSAL_MAX_CX_ERR:
+                            print(f"[Explore] BRIDGE/STAIR SIGNATURE area={area:.3f} cx={cx:.2f} → traverse")
+                            # Align by yaw then go slow forward for a short window.
+                            align_deadline = time.monotonic() + 2.5
+                            while time.monotonic() < align_deadline:
+                                rgb2 = sensors.get_rgb_frame()
+                                depth2 = sensors.get_depth_frame()
+                                if rgb2 is None:
+                                    break
+                                sig2 = stair_sig(rgb2, depth2)
+                                if sig2 is None:
+                                    break
+                                _, cx2 = sig2
+                                yaw_rate = _clamp((float(cx2) - 0.5) * TRAVERSAL_ALIGN_YAW_GAIN, -TRAVERSAL_ALIGN_YAW_MAX, TRAVERSAL_ALIGN_YAW_MAX)
+                                send_vel(0.0, yaw_rate)
+                                time.sleep(0.12)
+                                spin_sensors(0.03)
+
+                            trav_deadline = time.monotonic() + TRAVERSAL_SEC
+                            while time.monotonic() < trav_deadline:
+                                # During traversal we intentionally do not trigger cliff-avoid turns.
+                                send_vel(TRAVERSAL_VX, 0.0)
+                                time.sleep(0.15)
+                                spin_sensors(0.05)
+                            stop()
+
             # If we might be at a side drop (stair edge), turn away immediately.
             if (cliff_left_frames >= CLIFF_CONFIRM_FRAMES) or (cliff_right_frames >= CLIFF_CONFIRM_FRAMES):
                 side = "right" if cliff_left_frames >= CLIFF_CONFIRM_FRAMES else "left"
                 print(f"[Explore] CLIFF RISK on {('left' if side=='right' else 'right')} → TURN {side}")
+
+                # Mark local danger buffer so reachability/coverage ignores unsafe cliff edges.
+                cx, cy = world_to_cell(x, y, CELL_SIZE)
+                occ.mark_danger_disc(cx, cy, radius_cells=DANGER_RADIUS_CELLS)
+
                 state = State.TURN
                 # Bias the turn decision by making the risky side look "too close"
                 if side == "right":
@@ -722,7 +811,7 @@ def main():
         print("\n[Explore] Interrupted")
     finally:
         stop()
-        _save_results(grid, memory, time.monotonic() - start_time)
+        _save_results(grid, occ, start_cell, memory, time.monotonic() - start_time)
         if stair_detection is not None:
             (DATA_DIR / "stair_detection.json").write_text(
                 json.dumps(stair_detection, indent=2)
@@ -773,6 +862,10 @@ def _vlm_scan(camera, vision, memory, tracker, x: float, y: float) -> None:
     if frame is None:
         return
 
+
+def _clamp(v: float, lo: float, hi: float) -> float:
+    return lo if v < lo else hi if v > hi else v
+
     h, w, _ = frame.shape
     # Ask Claude to identify any notable objects
     prompt = "List any notable objects or landmarks you see (furniture, doors, stairs, signs). For each, return JSON: {\"objects\": [{\"label\": \"...\", \"box\": [x_min, y_min, x_max, y_max]}]}"
@@ -811,19 +904,46 @@ def _vlm_scan(camera, vision, memory, tracker, x: float, y: float) -> None:
         print(f"[VLM] Scan error: {e}")
 
 
-def _save_results(grid: CoverageGrid, memory: SpatialMemory, elapsed: float) -> None:
+def _save_results(
+    grid: CoverageGrid,
+    occ: OccupancyGrid,
+    start_cell: tuple[int, int] | None,
+    memory: SpatialMemory,
+    elapsed: float,
+) -> None:
     DATA_DIR.mkdir(exist_ok=True)
+
+    # Save visited coverage
     coverage_path = DATA_DIR / "coverage_map.json"
     data = grid.to_dict()
     data["elapsed_sec"] = round(elapsed, 1)
     data["area_m2"] = round(grid.count() * CELL_SIZE ** 2, 1)
     coverage_path.write_text(json.dumps(data, indent=2))
+
+    # Save lightweight reachability map + metrics
+    reach_path = DATA_DIR / "reachability_map.json"
+    reach_data = occ.to_dict()
+    reach_data["elapsed_sec"] = round(elapsed, 1)
+    if start_cell is not None:
+        metrics = occ.reachable_coverage(start_cell=start_cell, visited=set(grid._visited))
+        reach_data["start_cell"] = list(start_cell)
+        reach_data["reachable_free"] = metrics.reachable_free
+        reach_data["visited_reachable"] = metrics.visited_reachable
+        reach_data["reachable_coverage"] = round(metrics.coverage, 4)
+    reach_path.write_text(json.dumps(reach_data, indent=2))
+
     memory.save()
 
     print(f"\n[Explore] Done!")
     print(f"  Elapsed:   {elapsed:.0f}s")
     print(f"  Cells:     {grid.count()} ({data['area_m2']} m²)")
+    if start_cell is not None:
+        print(
+            f"  Reachable coverage: {reach_data.get('reachable_coverage', 0.0):.3f} "
+            f"({reach_data.get('visited_reachable', 0)}/{reach_data.get('reachable_free', 0)})"
+        )
     print(f"  Coverage:  {coverage_path}")
+    print(f"  Reach:     {reach_path}")
     print(memory.summary())
 
 

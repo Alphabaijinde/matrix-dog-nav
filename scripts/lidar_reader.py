@@ -117,6 +117,7 @@ class LidarSubscriber(Node):
     def __init__(self):
         super().__init__("lidar_reader")
         self._distances: Optional[SectorDistances] = None
+        self._points_xy: Optional[list[tuple[float, float]]] = None
         self._lock = threading.Lock()
         qos = QoSProfile(depth=10)
         qos.reliability = QoSReliabilityPolicy.BEST_EFFORT
@@ -127,16 +128,31 @@ class LidarSubscriber(Node):
     def _cb(self, msg: PointCloud2) -> None:
         points = _parse_point_cloud(msg)
         distances = _compute_sectors(points)
+        # Keep a lightweight 2D slice (x,y) for mapping.
+        pts2d: list[tuple[float, float]] = []
+        for x, y, z in points:
+            if z < Z_MIN or z > Z_MAX:
+                continue
+            r = math.hypot(x, y)
+            if r < R_MIN or r > R_MAX:
+                continue
+            pts2d.append((x, y))
         with self._lock:
             self._distances = distances
+            self._points_xy = pts2d
 
     def get_distances(self) -> Optional[SectorDistances]:
         with self._lock:
             return self._distances
 
+    def get_points_xy(self) -> Optional[list[tuple[float, float]]]:
+        with self._lock:
+            # return a shallow copy so callers don't race on list mutation
+            return list(self._points_xy) if self._points_xy is not None else None
+
 
 class LidarClient:
-    """Thread-safe LiDAR sector client with background ROS2 spin."""
+    """Thread-safe LiDAR sector + point client with background ROS2 spin."""
 
     def __init__(self):
         if not rclpy.ok():
@@ -149,6 +165,9 @@ class LidarClient:
 
     def get_distances(self) -> Optional[SectorDistances]:
         return self._node.get_distances()
+
+    def get_points_xy(self) -> Optional[list[tuple[float, float]]]:
+        return self._node.get_points_xy()
 
     def shutdown(self) -> None:
         self._node.destroy_node()
