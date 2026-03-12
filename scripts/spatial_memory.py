@@ -21,7 +21,12 @@ from typing import Optional
 
 
 class PoseTracker:
-    """Estimates robot pose via dead reckoning from velocity commands."""
+    """Pose provider.
+
+    Default implementation estimates robot pose via dead reckoning from velocity
+    commands, but it can also be *hard-synced* to an external pose source (e.g.
+    Odometry) via set_pose().
+    """
 
     def __init__(self):
         self.x: float = 0.0
@@ -53,6 +58,13 @@ class PoseTracker:
     def get_pose(self) -> tuple[float, float, float]:
         """Return (x, y, heading_radians)."""
         return self.x, self.y, self.heading
+
+    def set_pose(self, x: float, y: float, heading: float) -> None:
+        """Hard-sync pose from an external source (e.g., /odom)."""
+        self.x = float(x)
+        self.y = float(y)
+        self.heading = float(heading)
+        self._last_update = time.monotonic()
 
     def reset(self) -> None:
         self.x = 0.0

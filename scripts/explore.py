@@ -521,6 +521,10 @@ def main():
             x, y, yaw = sensors.get_pose()
             yaw_deg = math.degrees(yaw)
 
+            # Sync pose tracker to odom so SpatialMemory coordinates remain consistent
+            # even if other scripts also moved the robot.
+            tracker.set_pose(x, y, yaw)
+
             # Initialize start cell for reachable-coverage metrics.
             if start_cell is None:
                 start_cell = world_to_cell(x, y, CELL_SIZE)

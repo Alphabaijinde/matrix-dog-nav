@@ -17,10 +17,12 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import CompressedImage
+from nav_msgs.msg import Odometry
 
 sys.path.insert(0, str(Path(__file__).parent))
 from depth_reader import DepthSubscriber
 from dog_controller import DogController
+from spatial_memory import SpatialMemory, PoseTracker
 
 # Depth gradient threshold: vertical depth change > this → step edge (metres)
 STEP_GRAD_THRESH = 0.12   # 12 cm height difference per pixel row
@@ -52,10 +54,55 @@ class ImgSub(Node):
         self.frame = None
         self.sub = self.create_subscription(CompressedImage, topic, self.cb, 10)
 
+        # Odom (world pose)
+        self._x = 0.0
+        self._y = 0.0
+        self._yaw = 0.0
+        self._odom_sub = self.create_subscription(Odometry, "/odom/mujoco_odom", self.odom_cb, 10)
+
     def cb(self, msg: CompressedImage):
         arr = np.frombuffer(msg.data, np.uint8)
         img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         self.frame = img
+
+    def odom_cb(self, msg: Odometry):
+        pos = msg.pose.pose.position
+        q = msg.pose.pose.orientation
+        self._x = float(pos.x)
+        self._y = float(pos.y)
+        # yaw from quaternion
+        siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
+        cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+        self._yaw = float(np.arctan2(siny_cosp, cosy_cosp))
+
+    def get_pose(self) -> tuple[float, float, float]:
+        return self._x, self._y, self._yaw
+
+
+class OdomSub(Node):
+    """Minimal odom subscriber to provide a consistent pose for SpatialMemory."""
+
+    def __init__(self):
+        super().__init__("stair_odom")
+        self._x = 0.0
+        self._y = 0.0
+        self._yaw = 0.0
+        self._have = False
+        self._sub = self.create_subscription(Odometry, "/odom/mujoco_odom", self._cb, 10)
+
+    def _cb(self, msg: Odometry):
+        pos = msg.pose.pose.position
+        q = msg.pose.pose.orientation
+        self._x = float(pos.x)
+        self._y = float(pos.y)
+        # yaw from quaternion
+        siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
+        cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+        self._yaw = float(np.arctan2(siny_cosp, cosy_cosp))
+        self._have = True
+
+    def get_pose(self):
+        return self._x, self._y, self._yaw, self._have
 
 
 def stair_sig_depth(depth_frame: np.ndarray):
@@ -172,6 +219,12 @@ def stair_bounds_depth(depth_frame: np.ndarray) -> tuple[float, float, float] | 
     cx_norm   = (left_col + right_col) / 2.0 / w
     width_frac = (right_col - left_col) / w
 
+    # If the detected "stair" spans (almost) the full image width, it's often a
+    # false positive in tunnels/under-bridge areas where depth gradients come
+    # from walls/ceiling rather than step edges. Ignore these cases.
+    if width_frac >= 0.95:
+        return None
+
     return cx_norm, width_frac, signal
 
 
@@ -285,6 +338,9 @@ def main():
     depth_node = DepthSubscriber()
     print(f"Subscribed to {topic} + depth")
 
+    tracker = PoseTracker()
+    memory = SpatialMemory(persist_path=str(project_root / "data" / "spatial_memory.json"))
+
     def vel(vx: float, yaw: float, vy: float = 0.0):
         dog._send({"type": "velocity", "vx": float(vx), "vy": float(vy), "yaw_rate": float(yaw)})
 
@@ -332,9 +388,22 @@ def main():
             if f is None:
                 continue
 
+            # Sync pose tracker from odom so SpatialMemory is consistent.
+            ox, oy, oyaw = node.get_pose()
+            tracker.set_pose(ox, oy, oyaw)
+
             depth_frame = depth_node.get_frame()
             sig = stair_sig(f, depth_frame)
             if sig is None:
+                # Use spatial memory to bias search direction when we lose the target.
+                heading = memory.get_best_heading("stairs", tracker, max_age_sec=600.0)
+                if heading is not None:
+                    _, _, cur_yaw = tracker.get_pose()
+                    yaw_rate = memory.heading_to_turn_rate(heading, cur_yaw, max_yaw_rate=0.32, p_gain=1.1)
+                    vel(0.0, yaw_rate)
+                else:
+                    vel(0.0, 0.22)  # default search left
+
                 if close_seen:
                     lost_after_close += 1
                     if lost_after_close >= LOST_AFTER_CLOSE_LIMIT:
@@ -345,12 +414,22 @@ def main():
                         flush_attempt_once(attempt)
                         print("[Stair] Abort: lost stair signal after close approach.")
                         break
-                vel(0.0, 0.22)  # search left
                 continue
 
             area, cx = sig
             offset = cx - 0.5
             yaw = max(-0.42, min(0.42, -offset * 1.1))
+
+            # Record/update spatial memory for stairs using current odom pose.
+            h, w, _ = f.shape
+            memory.record_sighting(
+                label="stairs",
+                bbox_center_x=float(cx) * w,
+                image_width=w,
+                bbox_area_ratio=float(area),
+                pose_tracker=tracker,
+                distance_m=None,
+            )
             attempt["max_area"] = max(attempt["max_area"], float(area))
             attempt["max_abs_offset"] = max(attempt["max_abs_offset"], abs(float(offset)))
             attempt["last_seen_cx"] = float(cx)
