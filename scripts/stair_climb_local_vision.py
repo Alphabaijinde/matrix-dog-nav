@@ -504,13 +504,15 @@ def main():
             side_pass_frames = 0
 
             # Climb pulses
+            # If steps are slightly higher, we need a bit more impulse: higher vx
+            # and a slightly longer push, while keeping short closed-loop bursts.
             dither = 0.10 if abs(offset) < 0.15 else 0.0
             yaw2 = yaw + dither * osc
             osc *= -1
 
-            vel(0.36, yaw2)
-            time.sleep(0.55)
-            stop(0.12)
+            vel(0.44, yaw2)
+            time.sleep(0.72)
+            stop(0.14)
 
         if attempt["result"] == "running":
             attempt["result"] = "completed_loop"
